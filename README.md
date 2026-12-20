@@ -10,9 +10,9 @@
 
 **Starwork-Setup.exe, version 1.2.2 (beta), 20 December 2026**
 
-Download: https://www.dropbox.com/scl/fi/0wdj3gauubyy1uh98delv/Starwork-Setup.exe?rlkey=wora7ixjei6sd9q4fdc330ekd&st=jz4x6s3z&dl=1
+Download: https://github.com/starlightintelligence/Starwork/releases/download/v1.2.2/Starwork-Setup.exe
 
-- Size: 72,706,270 bytes
+Release page: https://github.com/starlightintelligence/Starwork/releases/tag/v1.2.2 Size: 72,706,270 bytes
 - SHA-256: `6b07dba425cf45d34e196f2d6c9e169876cd7bf66e0e5b67835f0ca0bb7e6c87`
 
 Verify the SHA-256 after downloading and before running the installer.
