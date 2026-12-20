@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+dist/
+build/
+*.exe
+*.nupkg
+tesseract/
+.venv/
+venv/
+*.log
+bridge.json

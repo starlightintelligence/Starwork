@@ -1,0 +1,238 @@
+"""Starwork — Local agent desktop app.
+
+Connects to the Starlight server via WebSocket and executes
+commands, file operations, and system actions on the user's PC.
+
+Usage:
+    python main.py [--mode readonly|ask|auto] [--key sk-starlight-...] [--code 123456]
+"""
+
+import argparse
+import asyncio
+import os
+import subprocess
+import sys
+
+import auth
+import config as config_module
+import permissions
+import ui
+import updater
+from client import BridgeClient
+
+
+def parse_args():
+    """Parse command-line arguments."""
+    parser = argparse.ArgumentParser(
+        description="Starwork — Local agent connection for Starlight AI",
+    )
+    parser.add_argument(
+        "--mode", choices=permissions.VALID_MODES,
+        help="Permission mode: readonly, ask, or auto",
+    )
+    parser.add_argument(
+        "--key",
+        help="Starlight API key (sk-starlight-...)",
+    )
+    parser.add_argument(
+        "--server",
+        help="Server URL (e.g. wss://starlightapp.org)",
+    )
+    parser.add_argument(
+        "--cwd",
+        help="Default working directory",
+    )
+    parser.add_argument(
+        "--code",
+        help="Pairing code from the browser (alternative to --key)",
+    )
+    return parser.parse_args()
+
+
+def _is_admin() -> bool:
+    """Check if the current process is running with admin/root privileges."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            return ctypes.windll.shell32.IsUserAnAdmin() != 0
+        else:
+            return os.geteuid() == 0
+    except Exception:
+        return False
+
+
+def _debug_log(msg: str):
+    """Write a debug message to the launcher log file."""
+    try:
+        import tempfile
+        log_path = os.path.join(tempfile.gettempdir(), "starwork-launcher.log")
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(f"[app] {msg}\n")
+    except Exception:
+        pass
+
+
+def _signal_ready():
+    """Signal the launcher process that the app is ready.
+
+    The launcher creates a named event 'StarworkReady' and waits on it.
+    When we set the event, the launcher shows the console window and
+    closes the splash screen.
+    Silently fails if the launcher isn't running (e.g. direct command-line use).
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+        kernel32 = ctypes.windll.kernel32
+
+        # Proper 64-bit handle declarations (default restype=c_int truncates on 64-bit)
+        kernel32.OpenEventW.restype = wintypes.HANDLE
+        kernel32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.SetEvent.restype = wintypes.BOOL
+        kernel32.SetEvent.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+        EVENT_MODIFY_STATE = 0x0002
+        event = kernel32.OpenEventW(EVENT_MODIFY_STATE, False, "StarworkReady")
+        _debug_log(f"OpenEventW returned: {event} (error: {ctypes.GetLastError()})")
+        if event:
+            result = kernel32.SetEvent(event)
+            _debug_log(f"SetEvent returned: {result}")
+            kernel32.CloseHandle(event)
+        else:
+            _debug_log("Event not found (launcher not running)")
+    except Exception as e:
+        _debug_log(f"Exception: {e}")
+
+
+def main():
+    """Entry point."""
+    # Set console window title
+    if sys.platform == "win32":
+        os.system("title Starwork")
+    else:
+        sys.stdout.write("\x1b]2;Starwork\x07")
+
+    if _is_admin():
+        if sys.platform == "win32":
+            # Relaunch as non-admin via explorer.exe (runs as the standard user)
+            exe_path = sys.executable
+            subprocess.Popen(["explorer.exe", exe_path])
+            sys.exit(0)
+        else:
+            print("  ! Starwork cannot run as administrator/root for security reasons.")
+            print("  ! Please run as a normal user.")
+            try:
+                input("\n  Press Enter to exit...")
+            except (EOFError, KeyboardInterrupt):
+                pass
+            sys.exit(1)
+
+    args = parse_args()
+    config = config_module.load_config()
+
+    # Apply CLI overrides
+    if args.key:
+        config["api_key"] = args.key
+    if args.server:
+        config["server_url"] = args.server
+    if args.mode:
+        config["mode"] = args.mode
+    if args.cwd:
+        config["default_cwd"] = args.cwd
+
+    # Render the banner first (instant — just print statements),
+    # THEN signal the launcher that we're ready so the console
+    # appears with content already visible.
+    ui.render_banner()
+
+    # Signal the launcher (if running) that the app is ready
+    # so it can show the console and close the splash screen.
+    # This is called BEFORE the update check (a network call with a
+    # 10s timeout) so the console appears immediately, not after the
+    # network round-trip.
+    _signal_ready()
+
+    # Check for updates before connecting
+    updater.run_update_check()
+
+    # Determine auth method: pairing code, API key, or interactive prompt
+    pairing_code = args.code
+    api_key = args.key
+
+    # If neither is provided via CLI, ask interactively
+    if not pairing_code and not api_key:
+        ui.render_info("Connect via:")
+        ui.render_info("    1. Pairing code  (from browser — recommended)")
+        ui.render_info("    2. API key  (from Starlight Studio)")
+        print()
+        try:
+            choice = input("  Choose [1/2] (default 1): ").strip()
+            # Clear the 5 lines: Connect via / option 1 / option 2 / blank / input line
+            print("\r\033[5A\033[J", end="")
+            if choice == "2":
+                api_key = input("  API key: ").strip()
+                if not api_key:
+                    ui.render_error("API key is required.")
+                    sys.exit(1)
+                config["api_key"] = api_key
+            else:
+                pairing_code = input("  Pairing code: ").strip()
+                if not pairing_code:
+                    ui.render_error("Pairing code is required.")
+                    sys.exit(1)
+        except (EOFError, KeyboardInterrupt):
+            ui.render_error("Cancelled.")
+            sys.exit(1)
+
+    # Connect using whichever method we have
+    if pairing_code:
+        ui.render_info(f"Pairing code: {pairing_code}")
+        ui.render_info("Connecting...")
+        config["pairing_code"] = pairing_code
+        config["api_key"] = ""
+    elif api_key or config.get("api_key"):
+        key = api_key or config["api_key"]
+        ui.render_info("Validating API key...")
+        user_info = auth.validate_api_key(key, config["server_url"])
+        if user_info is None:
+            ui.render_error("Could not validate API key.")
+            ui.render_info(f"Server: {config['server_url']}")
+            sys.exit(1)
+        ui.render_info("API key valid.")
+        config["api_key"] = key
+        config["pairing_code"] = None
+    else:
+        ui.render_error("No pairing code or API key provided.")
+        sys.exit(1)
+
+    # Default mode if not set (mode selection happens on the website)
+    if not config.get("mode") or config["mode"] not in permissions.VALID_MODES:
+        config["mode"] = "ask"
+
+    # Save config
+    config_module.save_config(config)
+
+    # Apply automation config to permissions
+    if config.get("auto_allow_automation"):
+        permissions.set_auto_allow(True)
+    if config.get("app_allowlist"):
+        permissions.set_app_allowlist(config["app_allowlist"])
+
+    # Create and run client
+    client = BridgeClient(config)
+
+    try:
+        asyncio.run(client.run())
+    except KeyboardInterrupt:
+        ui.render_info("\nShutting down...")
+    except Exception as e:
+        ui.render_error(f"Fatal error: {e}")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
