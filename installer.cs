@@ -35,16 +35,19 @@ class Installer
     static readonly Color ACCENT_BRIGHT = Color.FromRgb(0x9d, 0xb8, 0xe8);
     static readonly Color TEXT = Color.FromRgb(0xe8, 0xed, 0xf5);
     static readonly Color TEXT_DIM = Color.FromRgb(0x8f, 0xa0, 0xba);
+    static readonly Color PRIMARY = Color.FromRgb(0xc9, 0xd9, 0xf1);
+    static readonly Color PRIMARY_INK = Color.FromRgb(0x10, 0x1a, 0x2c);
     static readonly Color LINE = Color.FromRgb(0x27, 0x35, 0x4f);
 
     const string APP_NAME = "Starwork";
-    const string APP_VERSION = "2.0.0";
+    const string APP_VERSION = "2.1.0";
     const string APP_PUBLISHER = "Starlight AI";
     const string APP_URL = "https://starlightapp.org/starwork";
     const string MAGIC = "STWRKPKG";
 
     static Window _window;
     static string _installDir;
+    static bool _failed = false;
     static bool _silent = false;
     static bool _uninstallMode = false;
 
@@ -83,6 +86,7 @@ class Installer
         if (_silent)
         {
             DoInstall(null, null);
+            if (_failed) return 1;
             // Relaunch after update — use explorer.exe so the app runs as standard user
             string launcherPath = Path.Combine(_installDir, "starwork.exe");
             if (File.Exists(launcherPath))
@@ -113,8 +117,8 @@ class Installer
         var w = new Window
         {
             Title = APP_NAME + " Setup",
-            Width = 480,
-            Height = 380,
+            Width = 500,
+            Height = 430,
             WindowStyle = WindowStyle.None,
             AllowsTransparency = true,
             Background = Brushes.Transparent,
@@ -146,6 +150,7 @@ class Installer
         // --- Title bar (drag area + close button) ---
         var titleBar = new DockPanel
         {
+            LastChildFill = false,
             Background = Brushes.Transparent,
         };
 
@@ -153,7 +158,7 @@ class Installer
         {
             Text = "  " + APP_NAME + " Setup",
             Foreground = new SolidColorBrush(TEXT_DIM),
-            FontSize = 11,
+            FontSize = 13,
             FontFamily = new FontFamily("Segoe UI"),
             VerticalAlignment = VerticalAlignment.Center,
         };
@@ -272,7 +277,7 @@ class Installer
         // Hover trigger
         var hoverTrigger = new Trigger { Property = Button.IsMouseOverProperty, Value = true };
         if (isPrimary)
-            hoverTrigger.Setters.Add(new Setter(Button.BackgroundProperty, new SolidColorBrush(ACCENT_BRIGHT)));
+            hoverTrigger.Setters.Add(new Setter(Button.BackgroundProperty, new SolidColorBrush(Color.FromRgb(0xdc, 0xea, 0xfc))));
         else
             hoverTrigger.Setters.Add(new Setter(Button.BackgroundProperty, new SolidColorBrush(Color.FromArgb(0x40, LINE.R, LINE.G, LINE.B))));
         template.Triggers.Add(hoverTrigger);
@@ -325,7 +330,7 @@ class Installer
         {
             Text = "Version " + APP_VERSION,
             Foreground = new SolidColorBrush(ACCENT),
-            FontSize = 10,
+            FontSize = 12,
             FontFamily = new FontFamily("Segoe UI"),
             HorizontalAlignment = HorizontalAlignment.Center,
             Margin = new Thickness(0, 8, 0, 0),
@@ -334,9 +339,9 @@ class Installer
         // Description
         stack.Children.Add(new TextBlock
         {
-            Text = "Starwork connects Starlight AI to your PC — run commands, edit files, control your mouse and keyboard, and automate desktop apps. All from one chat.",
+            Text = "Let Starlight work with your files, run commands and use your apps. You approve what it does.",
             Foreground = new SolidColorBrush(TEXT_DIM),
-            FontSize = 11,
+            FontSize = 13,
             FontFamily = new FontFamily("Segoe UI"),
             TextWrapping = TextWrapping.Wrap,
             TextAlignment = TextAlignment.Center,
@@ -345,7 +350,7 @@ class Installer
         });
 
         // Install button
-        var installBtn = CreateButton("Install", ACCENT, TEXT, true, (s, e) => ShowInstallPage());
+        var installBtn = CreateButton("Install", PRIMARY, PRIMARY_INK, true, (s, e) => ShowInstallPage());
         installBtn.Width = 200;
         installBtn.Margin = new Thickness(0, 28, 0, 0);
         stack.Children.Add(installBtn);
@@ -355,7 +360,7 @@ class Installer
         {
             Text = "Cancel",
             Foreground = new SolidColorBrush(Color.FromRgb(0x5a, 0x6a, 0x82)),
-            FontSize = 11,
+            FontSize = 13,
             FontFamily = new FontFamily("Segoe UI"),
             HorizontalAlignment = HorizontalAlignment.Center,
             Margin = new Thickness(0, 12, 0, 0),
@@ -420,7 +425,7 @@ class Installer
         {
             Text = "Preparing...",
             Foreground = new SolidColorBrush(TEXT_DIM),
-            FontSize = 10,
+            FontSize = 12,
             FontFamily = new FontFamily("Segoe UI"),
             HorizontalAlignment = HorizontalAlignment.Center,
             Margin = new Thickness(0, 12, 0, 0),
@@ -459,7 +464,7 @@ class Installer
             if (!worker.IsAlive)
             {
                 pollTimer.Stop();
-                ShowFinishPage();
+                if (_failed) ShowFailedPage(); else ShowFinishPage();
             }
         };
         pollTimer.Start();
@@ -468,6 +473,39 @@ class Installer
     //========================================================
     // FINISH PAGE
     //========================================================
+    static void ShowFailedPage()
+    {
+        var stack = new StackPanel
+        {
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(40, 0, 40, 0),
+        };
+        stack.Children.Add(new TextBlock
+        {
+            Text = "Starwork wasn't installed",
+            Foreground = new SolidColorBrush(TEXT),
+            FontSize = 22,
+            FontWeight = FontWeights.SemiBold,
+            FontFamily = new FontFamily("Segoe UI"),
+            HorizontalAlignment = HorizontalAlignment.Center,
+        });
+        stack.Children.Add(new TextBlock
+        {
+            Text = "Close Starwork if it is still open and try again. If that doesn't help, download the installer again.",
+            Foreground = new SolidColorBrush(TEXT_DIM),
+            FontSize = 13,
+            FontFamily = new FontFamily("Segoe UI"),
+            TextWrapping = TextWrapping.Wrap,
+            TextAlignment = TextAlignment.Center,
+            Margin = new Thickness(0, 10, 0, 0),
+        });
+        var retry = CreateButton("Try again", PRIMARY, PRIMARY_INK, true, (s, e) => ShowInstallPage());
+        retry.Width = 200;
+        retry.Margin = new Thickness(0, 24, 0, 0);
+        stack.Children.Add(retry);
+        GetContent().Content = stack;
+    }
+
     static void ShowFinishPage()
     {
         var stack = new StackPanel
@@ -495,9 +533,9 @@ class Installer
         // Message
         stack.Children.Add(new TextBlock
         {
-            Text = "Starwork has been successfully installed. You can now launch it from your desktop or Start Menu.",
+            Text = "Find it on your desktop or in the Start menu.",
             Foreground = new SolidColorBrush(TEXT_DIM),
-            FontSize = 11,
+            FontSize = 13,
             FontFamily = new FontFamily("Segoe UI"),
             TextWrapping = TextWrapping.Wrap,
             TextAlignment = TextAlignment.Center,
@@ -508,9 +546,9 @@ class Installer
         // Launch checkbox
         var launchCb = new CheckBox
         {
-            Content = "Launch Starwork now",
+            Content = "Open Starwork now",
             Foreground = new SolidColorBrush(TEXT),
-            FontSize = 11,
+            FontSize = 13,
             FontFamily = new FontFamily("Segoe UI"),
             IsChecked = true,
             HorizontalAlignment = HorizontalAlignment.Center,
@@ -519,7 +557,7 @@ class Installer
         stack.Children.Add(launchCb);
 
         // Finish button
-        var finishBtn = CreateButton("Finish", ACCENT, TEXT, true, (s, e) =>
+        var finishBtn = CreateButton("Finish", PRIMARY, PRIMARY_INK, true, (s, e) =>
         {
             if (launchCb.IsChecked == true)
             {
@@ -568,7 +606,7 @@ class Installer
         {
             Text = "Are you sure you want to remove Starwork from your computer?",
             Foreground = new SolidColorBrush(TEXT_DIM),
-            FontSize = 11,
+            FontSize = 13,
             FontFamily = new FontFamily("Segoe UI"),
             TextWrapping = TextWrapping.Wrap,
             TextAlignment = TextAlignment.Center,
@@ -577,7 +615,7 @@ class Installer
         });
 
         // Uninstall button
-        var unBtn = CreateButton("Uninstall", ACCENT, TEXT, true, (s, e) => ShowUninstallProgressPage());
+        var unBtn = CreateButton("Uninstall", PRIMARY, PRIMARY_INK, true, (s, e) => ShowUninstallProgressPage());
         unBtn.Width = 200;
         unBtn.Margin = new Thickness(0, 28, 0, 0);
         stack.Children.Add(unBtn);
@@ -587,7 +625,7 @@ class Installer
         {
             Text = "Cancel",
             Foreground = new SolidColorBrush(Color.FromRgb(0x5a, 0x6a, 0x82)),
-            FontSize = 11,
+            FontSize = 13,
             FontFamily = new FontFamily("Segoe UI"),
             HorizontalAlignment = HorizontalAlignment.Center,
             Margin = new Thickness(0, 12, 0, 0),
@@ -628,7 +666,7 @@ class Installer
         {
             Text = "Removing files...",
             Foreground = new SolidColorBrush(TEXT_DIM),
-            FontSize = 10,
+            FontSize = 12,
             FontFamily = new FontFamily("Segoe UI"),
             HorizontalAlignment = HorizontalAlignment.Center,
             Margin = new Thickness(0, 12, 0, 0),
@@ -716,6 +754,7 @@ class Installer
     //========================================================
     static void DoInstall(Action<int> onProgress, Action<string> onStatus)
     {
+        _failed = false;
         try
         {
             Report(onStatus, "Stopping running processes...");
@@ -733,24 +772,24 @@ class Installer
             byte[][] payloads = ReadPayloads();
             if (payloads == null)
             {
-                Report(onStatus, "Error: Invalid installer package.");
+                _failed = true;
                 return;
             }
 
             // Extract starwork-app.exe
-            Report(onStatus, "Extracting starwork-app.exe...");
+            Report(onStatus, "Copying files...");
             Report(onProgress, 20);
             File.WriteAllBytes(Path.Combine(_installDir, "starwork-app.exe"), payloads[0]);
             Report(onProgress, 60);
 
             // Extract starwork.exe (launcher)
-            Report(onStatus, "Extracting starwork.exe...");
+            Report(onStatus, "Copying files...");
             Report(onProgress, 65);
             File.WriteAllBytes(Path.Combine(_installDir, "starwork.exe"), payloads[1]);
             Report(onProgress, 70);
 
             // Extract star.ico
-            Report(onStatus, "Extracting icon...");
+            Report(onStatus, "Copying files...");
             Report(onProgress, 72);
             File.WriteAllBytes(Path.Combine(_installDir, "star.ico"), payloads[2]);
 
@@ -794,6 +833,7 @@ class Installer
         }
         catch (Exception ex)
         {
+            _failed = true;
             Report(onStatus, "Error: " + ex.Message);
         }
     }
@@ -913,7 +953,7 @@ class Installer
                 protocol.SetValue("", "URL:Starwork Pairing");
                 protocol.SetValue("URL Protocol", "");
                 using (var command = protocol.CreateSubKey(@"shell\open\command"))
-                    command.SetValue("", "\"" + Path.Combine(_installDir,"starwork-app.exe") + "\" --pair-link \"%1\"");
+                    command.SetValue("", "\"" + Path.Combine(_installDir,"starwork.exe") + "\" --pair-link \"%1\"");
             }
             string keyPath = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\" + APP_NAME;
             using (var key = Registry.CurrentUser.CreateSubKey(keyPath))

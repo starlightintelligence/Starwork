@@ -3,7 +3,9 @@ $ErrorActionPreference="Stop"
 Set-Location $PSScriptRoot
 if (!(Test-Path "$OCR\tesseract.exe") -or !(Test-Path "$OCR\tessdata\eng.traineddata")) { throw "Missing Tesseract and English data" }
 $icon=if (Test-Path .\star.ico) {".\star.ico"} else {"..\star.ico"}
-& $Python -m PyInstaller --noconfirm --onefile --name starwork-app --icon $icon --add-data "$icon;." --add-data "$OCR;tesseract" --add-data "extension;extension" --hidden-import pystray._win32 --hidden-import pywinauto.controls.uiawrapper --hidden-import pywinauto.controls.uia_controls --hidden-import websockets.asyncio.client --hidden-import websockets.legacy.client --exclude-module pytest --exclude-module pandas --exclude-module matplotlib --exclude-module scipy --exclude-module IPython --exclude-module google --exclude-module fastapi --exclude-module playwright --exclude-module torch --exclude-module uvicorn --exclude-module sqlalchemy --exclude-module jupyter main.py
+$env:STARWORK_ICON=(Resolve-Path $icon).Path
+$env:STARWORK_OCR=(Resolve-Path $OCR).Path
+& $Python -m PyInstaller --noconfirm starwork.spec
 if ($LASTEXITCODE) { throw "Desktop build failed" }
 $fx="$env:windir\Microsoft.NET\Framework64\v4.0.30319"
 foreach($target in @("launcher","installer")){
@@ -13,6 +15,8 @@ foreach($target in @("launcher","installer")){
 }
 & $Python build_installer.py
 if ($LASTEXITCODE) { throw "Installer packaging failed" }
-& .\dist\starwork-app.exe --self-test
-if ($LASTEXITCODE) { throw "Desktop self-test failed" }
+# A windowed program returns at once and prints nothing, so wait and read its log.
+$test=Start-Process .\dist\starwork-app.exe --self-test -Wait -PassThru
+Get-Content "$env:TEMP\starwork-self-test.log"
+if ($test.ExitCode) { throw "Desktop self-test failed" }
 Get-FileHash Starwork-Setup.exe

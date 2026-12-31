@@ -44,6 +44,20 @@ def _get_automation():
 APPROVAL_TIMEOUT = 120
 
 
+def brief(msg):
+    """The command or path of a request, for the list on this PC. Never typed text."""
+    field = {
+        "exec": "command",
+        "app_launch": "command",
+        "read": "path",
+        "write": "path",
+        "list": "path",
+        "project": "path",
+        "os_focus_window": "title",
+    }.get(msg.get("type"))
+    return " ".join(str(msg.get(field) or "").split())[:200] if field else ""
+
+
 class BridgeClient:
     """WebSocket client that connects to the Starlight server and handles tool requests."""
 
@@ -254,10 +268,11 @@ class BridgeClient:
                     self.callback("forget", "")
                     break
             except Exception as e:
-                self.callback(
-                    "notice", "Connection unavailable. Check pairing and network."
+                refused = (
+                    getattr(getattr(e, "response", None), "status_code", 0) == 403
                 )
-                if getattr(getattr(e, "response", None), "status_code", 0) == 403:
+                self.callback("trouble", (refused, bool(self.pairing_code)))
+                if refused:
                     if self.resume:
                         self.callback("forget", "")
                     break
@@ -317,6 +332,7 @@ class BridgeClient:
     async def _handle_tool_request(self, ws, msg):
         """Handle a tool request from the server."""
         key, kind = msg.get("id", ""), msg.get("type", "")
+        outcome = ""
         try:
             if self.paused:
                 await ws.send(json.dumps({"id": key, "status": "blocked"}))
@@ -325,14 +341,16 @@ class BridgeClient:
 
             self.stops[key] = threading.Event()
             self.activity = kind
-            self.callback("activity", kind)
+            self.callback("started", (key, kind, brief(msg)))
             await self._request(ws, dict(msg))
         except asyncio.CancelledError:
+            outcome = "aborted"
             if self.connected:
                 await ws.send(json.dumps({"id": key, "status": "aborted"}))
             raise
         except Exception as exc:
-            self.callback("notice", f"{kind} failed ({type(exc).__name__})")
+            outcome = "error"
+            ui.render_error(f"{kind} failed ({type(exc).__name__})")
             if not isinstance(exc, ConnectionClosed):
                 await ws.send(json.dumps({"id": key, "status": "error"}))
         finally:
@@ -341,6 +359,8 @@ class BridgeClient:
             self.activity = ""
             self.pending_changes.pop(key, None)
             self._pending_approval_futures.pop(key, None)
+            # Without a result this request was denied, blocked or ran out of time.
+            self.callback("finished", (key, outcome))
 
     async def _request(self, ws, msg):
         msg_id = msg.get("id", "")
@@ -475,7 +495,7 @@ class BridgeClient:
             loop = asyncio.get_event_loop()
             approval_future: asyncio.Future = loop.create_future()
             self._pending_approval_futures[msg_id] = approval_future
-            self.callback("approval", msg_type)
+            self.callback("approval", (msg_id, msg_type))
             # Send pending_approval status to server (relayed to web UI)
             ui.render_pending_approval(msg_type, msg_type)
             await ws.send(
@@ -792,7 +812,9 @@ class BridgeClient:
                     command=msg.get("command", ""),
                     cwd=msg.get("cwd", ""),
                     timeout=msg.get("timeout", 30),
-                    output=lambda t: self.callback("output", t),
+                    output=lambda t: self.callback(
+                        "output", (msg["id"], msg.get("command", ""), t)
+                    ),
                     stopped=stopped,
                 )
             elif msg_type == "write":

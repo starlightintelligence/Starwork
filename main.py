@@ -13,6 +13,12 @@ import os
 import subprocess
 import sys
 
+# The desktop build has no console, so these are missing without a pipe.
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
 if (
     __name__ == "__main__"
     and len(sys.argv) > 1
@@ -59,6 +65,9 @@ def parse_args():
     )
     parser.add_argument("--pair-link")
     parser.add_argument("--console", action="store_true")
+    parser.add_argument(
+        "--background", action="store_true", help="Start in the tray"
+    )
     parser.add_argument("--self-test", action="store_true")
     return parser.parse_args()
 
@@ -92,8 +101,7 @@ def _signal_ready():
     """Signal the launcher process that the app is ready.
 
     The launcher creates a named event 'StarworkReady' and waits on it.
-    When we set the event, the launcher shows the console window and
-    closes the splash screen.
+    When we set the event, the launcher closes the splash screen.
     Silently fails if the launcher isn't running (e.g. direct command-line use).
     """
     if sys.platform != "win32":
@@ -125,6 +133,36 @@ def _signal_ready():
         _debug_log(f"Exception: {e}")
 
 
+def _open_console():
+    """The terminal interface of the desktop build brings its own console."""
+    import ctypes
+
+    if not getattr(sys, "frozen", False) or not ctypes.windll.kernel32.AllocConsole():
+        return
+    ctypes.windll.kernel32.SetConsoleTitleW("Starwork")
+    sys.stdin = open("CONIN$", encoding="utf-8")
+    sys.stdout = sys.stderr = open("CONOUT$", "w", encoding="utf-8", buffering=1)
+
+
+def _self_test():
+    """The desktop build cannot print, so a failure is also written to a file."""
+    import tempfile
+    import traceback
+
+    log = os.path.join(tempfile.gettempdir(), "starwork-self-test.log")
+    try:
+        from dashboard import smoke
+
+        smoke()
+        text, code = "Starwork self-test passed", 0
+    except BaseException:
+        text, code = traceback.format_exc(), 1
+    with open(log, "w", encoding="utf-8") as f:
+        f.write(text)
+    print(text, flush=True)
+    os._exit(code)
+
+
 def main():
     """Entry point."""
     args = parse_args()
@@ -136,18 +174,15 @@ def main():
         ):
             return
     if args.self_test:
-        from dashboard import smoke
-
-        smoke()
-        return
+        _self_test()
     if sys.platform == "win32":
         import ctypes
 
         ctypes.windll.user32.SetProcessDpiAwarenessContext(-4)
-    # Set console window title
-    if sys.platform == "win32":
-        os.system("title Starwork")
-    else:
+    terminal = sys.platform != "win32" or args.console or args.code or args.key
+    if terminal and sys.platform == "win32":
+        _open_console()
+    if terminal:
         sys.stdout.write("\x1b]2;Starwork\x07")
 
     if _is_admin():
@@ -177,25 +212,16 @@ def main():
     if args.cwd:
         config["default_cwd"] = args.cwd
 
-    # Render the banner first (instant — just print statements),
-    # THEN signal the launcher that we're ready so the console
-    # appears with content already visible.
-    ui.render_banner()
-
-    # Signal the launcher (if running) that the app is ready
-    # so it can show the console and close the splash screen.
-    # This is called BEFORE the update check (a network call with a
-    # 10s timeout) so the console appears immediately, not after the
-    # network round-trip.
-    _signal_ready()
-
-    if sys.platform == "win32" and not (args.console or args.code or args.key):
+    if not terminal:
         from dashboard import start
 
         if args.pair_link:
             config["server_url"] = "wss://starlightapp.org"
-        start(config, args.pair_link)
+        # The launcher closes its splash screen once the window is up.
+        start(config, args.pair_link, args.background, _signal_ready)
         return
+    ui.render_banner()
+    _signal_ready()
     # Check for updates before connecting
     updater.run_update_check()
 
