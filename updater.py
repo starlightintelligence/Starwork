@@ -1,164 +1,100 @@
-"""Auto-update system for Starwork.
+"""Automatic updates.
 
-Checks GitHub releases for a newer version on startup.
-If found, downloads the installer and runs it silently.
+starlightapp.org names the current version with the size and SHA-256 of its installer. The
+app already trusts that site with every action it takes. The installer itself comes from
+GitHub and only runs if it is exactly the file the site named, so whoever can change the
+GitHub releases alone cannot put a program on this PC.
 """
 
-import json
 import hashlib
 import hmac
+import json
 import os
+from pathlib import Path
+import re
 import subprocess
 import sys
-import tempfile
 import urllib.request
 
 from version import APP_VERSION
 
-REPO = "starlightintelligence/Starwork"
-API_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
+FEED = "https://starlightapp.org/api/starwork/release"
+FILES = "https://github.com/starlightintelligence/Starwork/releases/download/v{0}/Starwork-Setup.exe"
+FOLDER = Path(os.getenv("LOCALAPPDATA", str(Path.home()))) / "Starwork" / "updates"
+LARGEST = 400 * 1024 * 1024
 
 
-def _parse_version(tag: str) -> tuple:
-    """Parse a version tag like 'v1.2.3' into (1, 2, 3)."""
-    tag = tag.lstrip("v")
-    parts = tag.split(".")
+def numbers(version):
+    return tuple(int(part) for part in version.split("."))
+
+
+def check():
+    """The newer release, or None. Raises when the answer is missing or makes no sense."""
+    request = urllib.request.Request(FEED, headers={"User-Agent": "Starwork"})
+    with urllib.request.urlopen(request, timeout=15) as answer:
+        found = json.loads(answer.read(10_000))
+    version, digest, size = found["version"], found["sha256"], found["size"]
+    if (
+        not re.fullmatch(r"\d{1,4}\.\d{1,4}\.\d{1,4}", version)
+        or not re.fullmatch("[0-9a-f]{64}", digest)
+        or type(size) is not int
+        or not 0 < size <= LARGEST
+    ):
+        raise ValueError("Unexpected release")
+    if numbers(version) <= numbers(APP_VERSION):
+        return None
+    return {"version": version, "sha256": digest, "size": size}
+
+
+def path(release):
+    return FOLDER / f"Starwork-Setup-{release['version']}.exe"
+
+
+def intact(release):
     try:
-        return tuple(int(p) for p in parts)
-    except ValueError:
-        return (0, 0, 0)
+        with open(path(release), "rb") as file:
+            digest = hashlib.file_digest(file, "sha256").hexdigest()
+        return path(release).stat().st_size == release["size"] and hmac.compare_digest(digest, release["sha256"])
+    except OSError:
+        return False
 
 
-def check_for_update() -> dict | None:
-    """Check GitHub for a newer release. Returns release dict or None."""
+def download(release):
+    """Fetch the installer unless it is already here. Raises if it is not the announced file."""
+    FOLDER.mkdir(parents=True, exist_ok=True)
+    for old in FOLDER.iterdir():
+        if old != path(release):
+            old.unlink(missing_ok=True)
+    if intact(release):
+        return
+    part = path(release).with_suffix(".part")
+    request = urllib.request.Request(FILES.format(release["version"]), headers={"User-Agent": "Starwork"})
+    size = 0
+    with urllib.request.urlopen(request, timeout=60) as source, open(part, "wb") as target:
+        while chunk := source.read(1 << 20):
+            size += len(chunk)
+            if size > release["size"]:
+                raise ValueError("Too large")
+            target.write(chunk)
+    os.replace(part, path(release))
+    if not intact(release):
+        path(release).unlink(missing_ok=True)
+        raise ValueError("Not the announced file")
+
+
+def install(release, restart=True, background=False):
+    """Start the installer. It waits for this app to close. False if the file is not right."""
+    from launch import own_libraries
+
+    if not getattr(sys, "frozen", False) or not intact(release):
+        return False
+    options = ["/S"] + ([] if restart else ["/norestart"]) + (["/background"] if background else [])
     try:
-        req = urllib.request.Request(API_URL, headers={
-            "Accept": "application/vnd.github+json",
-            "User-Agent": "Starwork-Updater",
-        })
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-
-        latest_tag = data.get("tag_name", "")
-        latest_version = _parse_version(latest_tag)
-        current_version = _parse_version(APP_VERSION)
-
-        if latest_version > current_version:
-            return data
-    except Exception:
-        pass
-
-    return None
-
-
-def _find_installer_asset(release: dict) -> dict | None:
-    """Find the installer and its GitHub-published digest."""
-    for asset in release.get("assets", []):
-        if asset.get("name", "").lower() == "starwork-setup.exe":
-            return asset
-    return None
-
-
-def _verify_publisher_signature(path: str) -> bool:
-    """Refuse automatic execution unless the Windows signature matches our pinned signer."""
-    expected = os.environ.get("STARWORK_SIGNER_THUMBPRINT", "").replace(" ", "").upper()
-    if sys.platform != "win32" or len(expected) != 40:
-        return False
-    quoted_path = path.replace("'", "''")
-    script = (
-        "$s = Get-AuthenticodeSignature -LiteralPath '" + quoted_path + "'; "
-        "if ($s.Status -ne 'Valid' -or $null -eq $s.SignerCertificate) {exit 2}; "
-        "Write-Output $s.SignerCertificate.Thumbprint"
-    )
-    result = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
-        capture_output=True, text=True, timeout=25,
-    )
-    return result.returncode == 0 and hmac.compare_digest(
-        result.stdout.strip().upper(), expected
-    )
-
-
-def download_and_install(download_url: str, new_version: str, expected_digest: str) -> bool:
-    """Verify release digest and trusted publisher signature before executing an update."""
-    from urllib.parse import urlparse
-    parsed = urlparse(download_url)
-    if parsed.scheme != "https" or parsed.hostname != "github.com":
-        return False
-    if not parsed.path.startswith("/starlightintelligence/Starwork/releases/download/"):
-        return False
-    if not expected_digest.startswith("sha256:") or len(expected_digest) != 71:
-        return False
-    expected_hash = expected_digest[7:].lower()
-    if any(ch not in "0123456789abcdef" for ch in expected_hash):
-        return False
-    if not os.environ.get("STARWORK_SIGNER_THUMBPRINT"):
-        return False  # Deployment must pin the expected code-signing certificate.
-    installer_path = ""
-    launched = False
-    try:
-        with tempfile.NamedTemporaryFile(prefix="starwork-", suffix=".exe", delete=False) as tmp:
-            installer_path = tmp.name
-            digest = hashlib.sha256()
-            total = 0
-            req = urllib.request.Request(download_url, headers={"User-Agent": "Starwork-Updater"})
-            with urllib.request.urlopen(req, timeout=120) as response:
-                while True:
-                    chunk = response.read(65536)
-                    if not chunk:
-                        break
-                    total += len(chunk)
-                    if total > 200 * 1024 * 1024:
-                        return False
-                    digest.update(chunk)
-                    tmp.write(chunk)
-        if not hmac.compare_digest(digest.hexdigest(), expected_hash):
-            return False
-        if not _verify_publisher_signature(installer_path):
-            return False
-        subprocess.Popen(
-            [installer_path, "/S"],
-            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
-        )
-        launched = True
+        with own_libraries():
+            subprocess.Popen(
+                [str(path(release)), *options], cwd=str(FOLDER), close_fds=True,
+                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+            )
         return True
-    except Exception:
+    except OSError:
         return False
-    finally:
-        if installer_path and not launched:
-            try:
-                os.unlink(installer_path)
-            except OSError:
-                pass
-
-
-def run_update_check():
-    """Check for update and install if available. Exits process on update."""
-    release = check_for_update()
-    if not release:
-        return
-
-    new_version = release.get("tag_name", "unknown")
-    installer = _find_installer_asset(release)
-
-    if not installer:
-        return
-    # Unsigned releases require a manual download.
-    # Remain fail-closed until releases are publisher-signed and the trusted
-    # signing certificate thumbprint is explicitly configured.
-    if not os.environ.get("STARWORK_SIGNER_THUMBPRINT", "").strip():
-        print("  Starwork auto-update disabled: trusted publisher certificate is not configured.")
-        print("  Release information: https://github.com/starlightintelligence/Starwork/releases/latest")
-        return
-
-    print(f"  Update available: {new_version}")
-    print(f"  Downloading and installing...")
-    print()
-
-    success = download_and_install(installer.get("browser_download_url", ""), new_version, installer.get("digest") or "")
-    if success:
-        print(f"  Installing update... Starwork will restart shortly.")
-        sys.exit(0)
-    else:
-        print(f"  Update download failed. Continuing with current version.")
-        print()

@@ -16,13 +16,25 @@ except ImportError:
 
 
 MAX_READ_SIZE = 1024 * 1024  # 1MB
+# Without this PowerShell answers in an old code page and every ü or ğ is lost.
+UTF8 = "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);$OutputEncoding=[Console]::OutputEncoding;"
+
+
+def failure(e):
+    """An error with a reason that the server knows by name."""
+    reason = "failed"
+    if isinstance(e, (FileNotFoundError, NotADirectoryError, psutil.NoSuchProcess)):
+        reason = "missing"
+    elif isinstance(e, (PermissionError, psutil.AccessDenied)):
+        reason = "no_access"
+    return {"status": "error", "reason": reason, "error": str(e)}
 
 
 async def execute_exec(
     command: str, cwd: str = "", timeout: int = 30, output=None, stopped=lambda: False
 ) -> dict:
     args = (
-        ["powershell", "-NoProfile", "-NonInteractive", "-Command", command]
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", UTF8 + command]
         if sys.platform == "win32"
         else ["sh", "-c", command]
     )
@@ -54,6 +66,7 @@ async def execute_exec(
             if stopped() or time.monotonic() >= deadline:
                 return {
                     "status": "aborted" if stopped() else "error",
+                    "timed_out": not stopped(),
                     "error": "Command interrupted",
                 }
             await asyncio.wait([work], timeout=0.15)
@@ -83,14 +96,14 @@ async def execute_write(path: str, content: str) -> dict:
         if not p.is_absolute():
             p = Path.home() / path
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(content, encoding="utf-8")
+        p.write_text(content, encoding="utf-8", newline="")
         return {
             "status": "ok",
             "path": str(p),
-            "bytes": len(content),
+            "bytes": len(content.encode()),
         }
     except Exception as e:
-        return {"status": "error", "error": str(e)}
+        return failure(e)
 
 
 async def execute_read(path: str) -> dict:
@@ -100,7 +113,7 @@ async def execute_read(path: str) -> dict:
         if not p.is_absolute():
             p = Path.home() / path
         if not p.exists():
-            return {"status": "error", "error": f"File not found: {p}"}
+            raise FileNotFoundError(p)
         if p.stat().st_size > MAX_READ_SIZE:
             with p.open("rb") as f:
                 content = f.read(MAX_READ_SIZE).decode("utf-8", "replace")
@@ -109,7 +122,7 @@ async def execute_read(path: str) -> dict:
             content = p.read_text(encoding="utf-8", errors="replace")
         return {"status": "ok", "content": content}
     except Exception as e:
-        return {"status": "error", "error": str(e)}
+        return failure(e)
 
 
 async def execute_list(path: str = "") -> dict:
@@ -119,7 +132,7 @@ async def execute_list(path: str = "") -> dict:
         if not p.is_absolute():
             p = Path.home() / p
         if not p.exists():
-            return {"status": "error", "error": f"Directory not found: {p}"}
+            raise FileNotFoundError(p)
         entries = []
         for item in p.iterdir():
             if len(entries) >= 1000:
@@ -139,7 +152,7 @@ async def execute_list(path: str = "") -> dict:
                 )
         return {"status": "ok", "path": str(p), "entries": entries}
     except Exception as e:
-        return {"status": "error", "error": str(e)}
+        return failure(e)
 
 
 async def execute_process_list() -> dict:
@@ -167,7 +180,7 @@ async def execute_process_list() -> dict:
         procs.sort(key=lambda x: x["memory_mb"], reverse=True)
         return {"status": "ok", "processes": procs}
     except Exception as e:
-        return {"status": "error", "error": str(e)}
+        return failure(e)
 
 
 async def execute_process_kill(pid: int) -> dict:
@@ -179,13 +192,10 @@ async def execute_process_kill(pid: int) -> dict:
             p.wait(timeout=5)
         except psutil.TimeoutExpired:
             p.kill()
+            p.wait(timeout=5)
         return {"status": "ok"}
-    except psutil.NoSuchProcess:
-        return {"status": "error", "error": f"Process {pid} not found"}
-    except psutil.AccessDenied:
-        return {"status": "error", "error": f"Access denied killing process {pid}"}
     except Exception as e:
-        return {"status": "error", "error": str(e)}
+        return failure(e)
 
 
 async def execute_app_launch(command: str, cwd: str = "") -> dict:
@@ -194,21 +204,20 @@ async def execute_app_launch(command: str, cwd: str = "") -> dict:
         cwd = str(Path.home())
 
     if sys.platform == "win32":
-        shell_args = ["cmd", "/c", "start", "", "/b", command]
-    else:
-        shell_args = ["sh", "-c", f"{command} &"]
+        from launch import launch
 
+        return await asyncio.to_thread(launch, command, cwd)
     try:
         subprocess.Popen(
-            shell_args,
+            ["sh", "-c", f"{command} &"],
             cwd=cwd if os.path.isdir(cwd) else None,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             stdin=subprocess.DEVNULL,
         )
         return {"status": "ok"}
-    except Exception as e:
-        return {"status": "error", "error": str(e)}
+    except Exception:
+        return {"status": "error", "reason": "failed"}
 
 
 async def execute_clipboard(action: str, content: str = "") -> dict:
@@ -227,56 +236,40 @@ async def execute_clipboard(action: str, content: str = "") -> dict:
         else:
             return {"status": "error", "error": f"Unknown clipboard action: {action}"}
     except Exception as e:
-        return {"status": "error", "error": str(e)}
+        return failure(e)
 
 
 async def execute_notify(title: str, message: str) -> dict:
     """Show a desktop notification."""
     try:
         if sys.platform == "win32":
-            # Use PowerShell toast notification
+            # Windows shows nothing for a sender it does not know, so this one speaks as PowerShell.
             ps_script = (
+                "$ErrorActionPreference='Stop'; "
                 "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; "
                 "$template = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); "
                 "$textNodes = $template.GetElementsByTagName('text'); "
                 "$textNodes.Item(0).AppendChild($template.CreateTextNode($env:STARWORK_TITLE)) > $null; "
                 "$textNodes.Item(1).AppendChild($template.CreateTextNode($env:STARWORK_MESSAGE)) > $null; "
                 "$toast = [Windows.UI.Notifications.ToastNotification]::new($template); "
-                "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Starwork').Show($toast);"
+                "$sender = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe'; "
+                "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($sender).Show($toast);"
             )
-            subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_script],
-                env={
-                    **os.environ,
-                    "STARWORK_TITLE": title,
-                    "STARWORK_MESSAGE": message,
-                },
-                capture_output=True,
-                timeout=10,
-            )
+            args, env = ["powershell", "-NoProfile", "-Command", ps_script], {
+                **os.environ, "STARWORK_TITLE": title, "STARWORK_MESSAGE": message,
+            }
         elif sys.platform == "darwin":
-            subprocess.run(
-                [
-                    "osascript",
-                    "-e",
-                    "on run argv",
-                    "-e",
-                    "display notification (item 2 of argv) with title (item 1 of argv)",
-                    "-e",
-                    "end run",
-                    "--",
-                    title,
-                    message,
-                ],
-                capture_output=True,
-                timeout=10,
-            )
+            args, env = [
+                "osascript", "-e", "on run argv", "-e",
+                "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", "--",
+                title, message,
+            ], None
         else:
-            subprocess.run(
-                ["notify-send", "--", title, message],
-                capture_output=True,
-                timeout=10,
-            )
-        return {"status": "ok"}
+            args, env = ["notify-send", "--", title, message], None
+        shown = await asyncio.to_thread(
+            subprocess.run, args, env=env, capture_output=True, timeout=10,
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+        )
+        return {"status": "ok"} if shown.returncode == 0 else {"status": "error", "reason": "failed"}
     except Exception as e:
-        return {"status": "error", "error": str(e)}
+        return failure(e)

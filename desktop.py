@@ -5,6 +5,8 @@ import base64
 import io
 import time
 
+from version import APP_VERSION
+
 
 def controls(msg, stop, handle):
     import pythoncom
@@ -96,6 +98,7 @@ async def status(client, ws):
             type="status",
             mode=client.mode,
             machine_name=client.machine_name,
+            app=APP_VERSION,
             paused=client.paused,
             sharing=client.sharing,
             project=client.project.root.name if client.project else "",

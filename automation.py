@@ -67,6 +67,64 @@ import audit_log
 import permissions
 
 
+KEY_NAMES = {"control": "ctrl", "windows": "win", "cmd": "win", "command": "win", "super": "win", "meta": "win",
+             "option": "alt", "del": "delete", "ins": "insert", "spacebar": "space", "return": "enter",
+             "arrowup": "up", "arrowdown": "down", "arrowleft": "left", "arrowright": "right"}
+
+
+def _key(name):
+    """The name pyautogui knows. It ignores any other one without a word."""
+    key = str(name).lower()
+    if len(key) > 1:
+        key = key.replace("_", "").replace("-", "").replace(" ", "")
+    key = KEY_NAMES.get(key, key)
+    if not pyautogui.isValidKey(key):
+        raise ValueError("Unknown key")
+    return key
+
+
+def _screen():
+    """All monitors as one picture, and where its corner is in mouse coordinates."""
+    import ctypes
+    from PIL import ImageGrab
+
+    left, top = (ctypes.windll.user32.GetSystemMetrics(n) for n in (76, 77))
+    return ImageGrab.grab(all_screens=True), left, top
+
+
+def _find_words(data, text):
+    """The box around `text` on one line: whole words first, then a part of a single word."""
+    wanted = text.casefold().split()
+    if not wanted:
+        return None
+    lines = {}
+    for i, word in enumerate(data["text"]):
+        if word.strip():
+            place = tuple(data[k][i] for k in ("block_num", "par_num", "line_num"))
+            lines.setdefault(place, []).append((word.strip().casefold(), i))
+
+    def same(found, word):
+        return found == word or found.strip(".,:;!?()[]\"'…") == word
+
+    def box(hits):
+        left, top = min(data["left"][i] for i in hits), min(data["top"][i] for i in hits)
+        right = max(data["left"][i] + data["width"][i] for i in hits)
+        bottom = max(data["top"][i] + data["height"][i] for i in hits)
+        return left, top, right - left, bottom - top, " ".join(data["text"][i].strip() for i in hits)
+
+    for line in lines.values():
+        for at in range(len(line) - len(wanted) + 1):
+            part = line[at : at + len(wanted)]
+            if all(same(found, word) for (found, _), word in zip(part, wanted)):
+                return box([i for _, i in part])
+    if len(wanted) == 1 and len(wanted[0]) > 1:
+        for line in lines.values():
+            for found, i in line:
+                if wanted[0] in found:
+                    return box([i])
+    return None
+
+
 def _check_available() -> dict | None:
     """Check if automation dependencies are available."""
     if pyautogui is None:
@@ -162,7 +220,11 @@ async def execute_screenshot(region: str = "") -> dict:
 
             x, y = (ctypes.windll.user32.GetSystemMetrics(n) for n in (76, 77))
         buf = io.BytesIO()
-        shot.save(buf, format="PNG")
+        kind = "PNG"
+        shot.save(buf, format=kind)
+        if buf.tell() > 6_000_000:  # Several large monitors would break the connection.
+            kind, buf = "JPEG", io.BytesIO()
+            shot.convert("RGB").save(buf, format=kind, quality=85)
         img_data = base64.b64encode(buf.getvalue()).decode("utf-8")
 
         audit_log.log_action("screenshot", region or "full")
@@ -170,7 +232,7 @@ async def execute_screenshot(region: str = "") -> dict:
         return {
             "status": "ok",
             "image": img_data,
-            "mime_type": "image/png",
+            "mime_type": "image/" + kind.lower(),
             "origin": [x, y],
             "width": shot.width,
             "height": shot.height,
@@ -282,6 +344,7 @@ async def execute_key(key: str, duration_ms: int = 100) -> dict:
         overlay.update_text(f"Key: {key}")
         if type(duration_ms) not in (int, float) or not 0 <= duration_ms <= 10000:
             return {"status": "error", "error": "Key duration must be 0–10000 ms"}
+        key = _key(key)
         _check_input_target()
         try:
             pyautogui.keyDown(key)
@@ -309,6 +372,9 @@ async def execute_hotkey(keys: list[str]) -> dict:
         return err
 
     try:
+        keys = [_key(key) for key in keys]
+        if not keys:
+            raise ValueError("No keys")
         combo = "+".join(keys)
         overlay.update_text(f"Hotkey: {combo}")
         _check_input_target()
@@ -339,11 +405,12 @@ async def execute_scroll(amount: int, x: int = 0, y: int = 0) -> dict:
         overlay.update_text(f"Scroll {amount}")
         if x and y:
             _check_input_target((x, y))
-            pyautogui.scroll(amount, x=x, y=y)
+            pyautogui.moveTo(x, y)
         else:
             if permissions.get_app_allowlist():
-                _check_input_target(pyautogui.position())
-            pyautogui.scroll(amount)
+                _check_input_target(tuple(int(n) for n in pyautogui.position()))
+        # Windows counts 120 for each notch of the wheel, and up is positive.
+        pyautogui.scroll(-max(-100, min(int(amount), 100)) * 120)
         audit_log.log_action("scroll", str(amount))
         return {"status": "ok", "amount": amount}
     except Exception as e:
@@ -460,8 +527,8 @@ async def execute_find_image(image_b64: str, confidence: float = 0.8) -> dict:
                 np.asarray(source.convert("RGB")), cv2.COLOR_RGB2BGR
             )
 
-        screenshot = pyautogui.screenshot()
-        screen_np = np.array(screenshot)
+        screenshot, off_x, off_y = _screen()
+        screen_np = np.array(screenshot.convert("RGB"))
         screen_np = cv2.cvtColor(screen_np, cv2.COLOR_RGB2BGR)
 
         th, tw = template.shape[:2]
@@ -473,8 +540,8 @@ async def execute_find_image(image_b64: str, confidence: float = 0.8) -> dict:
         min_val, max_val, min_loc, max_loc = cv2.minMaxLoc(result)
 
         if max_val >= confidence:
-            cx = max_loc[0] + tw // 2
-            cy = max_loc[1] + th // 2
+            cx = max_loc[0] + tw // 2 + off_x
+            cy = max_loc[1] + th // 2 + off_y
             audit_log.log_action(
                 "find_image", f"found at ({cx}, {cy}) conf={max_val:.2f}"
             )
@@ -519,7 +586,7 @@ async def execute_find_text(text: str) -> dict:
         }
 
     try:
-        screenshot = pyautogui.screenshot()
+        screenshot, off_x, off_y = _screen()
         data = await asyncio.to_thread(
             pytesseract.image_to_data,
             screenshot,
@@ -532,30 +599,21 @@ async def execute_find_text(text: str) -> dict:
             timeout=12,
         )
 
-        text_lower = text.lower()
-        for i in range(len(data["text"])):
-            word = data["text"][i].strip()
-            if not word:
-                continue
-            if text_lower in word.lower() or word.lower() in text_lower:
-                x = data["left"][i]
-                y = data["top"][i]
-                w = data["width"][i]
-                h = data["height"][i]
-                cx = x + w // 2
-                cy = y + h // 2
-                audit_log.log_action("find_text")
-                return {
-                    "status": "ok",
-                    "found": True,
-                    "x": cx,
-                    "y": cy,
-                    "left": x,
-                    "top": y,
-                    "width": w,
-                    "height": h,
-                    "matched_word": word,
-                }
+        if found := _find_words(data, text):
+            x, y, w, h, words = found
+            x, y = x + off_x, y + off_y
+            audit_log.log_action("find_text")
+            return {
+                "status": "ok",
+                "found": True,
+                "x": x + w // 2,
+                "y": y + h // 2,
+                "left": x,
+                "top": y,
+                "width": w,
+                "height": h,
+                "matched_word": words,
+            }
 
         audit_log.log_action("find_text")
         return {"status": "ok", "not_found": True}
@@ -577,9 +635,10 @@ async def execute_list_windows() -> dict:
 
     try:
         windows = gw.getAllWindows()
+        active = getattr(gw.getActiveWindow(), "_hWnd", None)
         result = []
         for w in windows:
-            if not w.title.strip():
+            if not w.title.strip() or not w.visible:
                 continue
             result.append(
                 {
@@ -588,7 +647,7 @@ async def execute_list_windows() -> dict:
                     "top": w.top,
                     "width": w.width,
                     "height": w.height,
-                    "is_active": False,
+                    "is_active": w._hWnd == active,
                 }
             )
         return {"status": "ok", "windows": result}
@@ -609,23 +668,20 @@ async def execute_focus_window(title: str, exact: bool = False) -> dict:
         }
 
     try:
-        title_lower = title.lower()
-        windows = gw.getAllWindows()
-        for w in windows:
-            if (
-                title_lower == w.title.lower()
-                if exact
-                else title_lower in w.title.lower()
-            ):
-                try:
-                    w.activate()
-                except Exception:
-                    pass
-                if getattr(gw.getActiveWindow(), "_hWnd", None) != w._hWnd:
-                    return {"status": "error", "error": "Focus did not change"}
-                audit_log.log_action("focus_window", w.title)
-                return {"status": "ok", "title": w.title}
-        return {"status": "ok", "not_found": True}
+        import windows
+
+        wanted = title.casefold().strip()
+        if not wanted:
+            return {"status": "ok", "not_found": True}
+        found = [w for w in gw.getAllWindows() if w.visible and (
+            w.title.casefold() == wanted if exact else wanted in w.title.casefold())]
+        found.sort(key=lambda w: w.title.casefold() != wanted)
+        if not found:
+            return {"status": "ok", "not_found": True}
+        if not await asyncio.to_thread(windows.bring_up, found[0]._hWnd):
+            return {"status": "error", "error": "Focus did not change"}
+        audit_log.log_action("focus_window", found[0].title)
+        return {"status": "ok", "title": found[0].title}
     except Exception as e:
         return {"status": "error", "error": str(e)}
 

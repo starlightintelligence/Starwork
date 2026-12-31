@@ -14,6 +14,7 @@ from websockets.exceptions import ConnectionClosed, ConnectionClosedOK
 import executor
 import permissions
 import ui
+from version import APP_VERSION
 
 # Lazy imports — only loaded when needed to reduce startup time
 _overlay = None
@@ -54,6 +55,7 @@ def brief(msg):
         "list": "path",
         "project": "path",
         "os_focus_window": "title",
+        "os_browser": "url",
     }.get(msg.get("type"))
     return " ".join(str(msg.get(field) or "").split())[:200] if field else ""
 
@@ -200,6 +202,7 @@ class BridgeClient:
                                 "type": "status",
                                 "mode": self.mode,
                                 "machine_name": self.machine_name,
+                                "app": APP_VERSION,
                             }
                         )
                     )
@@ -352,7 +355,8 @@ class BridgeClient:
             outcome = "error"
             ui.render_error(f"{kind} failed ({type(exc).__name__})")
             if not isinstance(exc, ConnectionClosed):
-                await ws.send(json.dumps({"id": key, "status": "error"}))
+                reason = executor.failure(exc)["reason"]
+                await ws.send(json.dumps({"id": key, "status": "error", "reason": reason}))
         finally:
             if key in self.stops:
                 self.stops.pop(key).set()
@@ -376,6 +380,19 @@ class BridgeClient:
                 )
             )
             return
+
+        if msg_type == "os_browser":
+            import browser
+
+            try:
+                msg["_page"] = await browser.where(msg)
+            except (browser.Problem, OSError) as why:
+                reason = str(why) if isinstance(why, browser.Problem) else "no_page"
+                self.callback("result", (msg, "error"))
+                await ws.send(
+                    json.dumps({"id": msg_id, "status": "error", "reason": reason})
+                )
+                return
 
         # Build a human-readable detail string for display and permission check
         kind = msg_type
@@ -423,7 +440,10 @@ class BridgeClient:
         if msg_type in permissions.OS_ACTIONS and permissions.get_app_allowlist():
             active_title = ""
             try:
-                active_title = _get_automation()._get_active_window_title()
+                if msg_type == "os_browser":  # Acts in its own window, not the active one.
+                    active_title = browser.NAME
+                else:
+                    active_title = _get_automation()._get_active_window_title()
             except Exception:
                 active_title = ""
             if not permissions.target_allowed(
@@ -456,7 +476,10 @@ class BridgeClient:
         }:
             import win32gui
 
+            import windows
+
             msg["_handle"] = win32gui.GetForegroundWindow()
+            msg["_owner"] = windows.owner(msg["_handle"])
             detail = win32gui.GetWindowText(msg["_handle"]) + "\n" + detail
         scope = ""
         if (
@@ -472,6 +495,8 @@ class BridgeClient:
             and action in ("inspect", "wait")
         ):
             scope = f"{win32gui.GetWindowText(msg['_handle'])} · {msg['_handle']}"
+        if msg_type == "os_browser" and self.mode == "ask" and action in browser.READS:
+            scope = f"{browser.NAME} · {msg['_page'][1]}"
         allowed = scope and (
             self.grants.get((scope, msg.get("task")), 0) > time.monotonic()
             or self.grants.get((scope, "timed"), 0) > time.monotonic()
@@ -583,7 +608,14 @@ class BridgeClient:
             if msg.get("_handle"):
                 import win32gui
 
-                if win32gui.GetForegroundWindow() != msg["_handle"]:
+                import windows
+
+                # Answering in the browser put that in front. Go back to the approved window, no other.
+                if win32gui.GetForegroundWindow() != msg["_handle"] and not (
+                    msg["_owner"]
+                    and windows.owner(msg["_handle"]) == msg["_owner"]
+                    and await asyncio.to_thread(windows.bring_up, msg["_handle"])
+                ):
                     await ws.send(json.dumps({"id": msg_id, "status": "blocked"}))
                     return
             try:
@@ -702,7 +734,11 @@ class BridgeClient:
     def _describe_request(self, msg: dict) -> str:
         """Build a human-readable description of a request for display."""
         msg_type = msg.get("type", "")
-        if msg_type in ("project", "os_control", "os_browser"):
+        if msg_type == "os_browser":
+            from browser import describe
+
+            return describe(msg)
+        if msg_type in ("project", "os_control"):
             return json.dumps(
                 {k: v for k, v in msg.items() if k not in ("id", "task", "payload")},
                 ensure_ascii=False,
@@ -804,7 +840,7 @@ class BridgeClient:
                 result = await asyncio.to_thread(controls, msg, stopped, msg["_handle"])
                 return {"status": "ok", "result": result}
             if msg_type == "os_browser":
-                from browser_link import request
+                from browser import request
 
                 return await request(msg, stopped)
             if msg_type == "exec":
@@ -847,6 +883,10 @@ class BridgeClient:
                     content=msg.get("content", ""),
                 )
             elif msg_type == "notify":
+                if self.config.get("notify"):  # The desktop window shows it from the tray.
+                    if self.config["notify"]():
+                        self.callback("message", (msg.get("title", ""), msg.get("message", "")))
+                        return {"status": "ok"}
                 return await executor.execute_notify(
                     title=msg.get("title", ""),
                     message=msg.get("message", ""),

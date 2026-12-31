@@ -7,6 +7,8 @@
 // Usage:
 //   Starwork-Setup.exe          — GUI install
 //   Starwork-Setup.exe /S       — Silent install (for auto-updates)
+//       /norestart              — do not open Starwork afterwards
+//       /background             — open it in the tray, without the splash screen
 //   Starwork-Setup.exe /uninstall — GUI uninstall
 //   Starwork-Setup.exe /uninstall /S — Silent uninstall
 
@@ -40,7 +42,7 @@ class Installer
     static readonly Color LINE = Color.FromRgb(0x27, 0x35, 0x4f);
 
     const string APP_NAME = "Starwork";
-    const string APP_VERSION = "2.1.0";
+    const string APP_VERSION = "2.2.0";
     const string APP_PUBLISHER = "Starlight AI";
     const string APP_URL = "https://starlightapp.org/starwork";
     const string MAGIC = "STWRKPKG";
@@ -49,6 +51,8 @@ class Installer
     static string _installDir;
     static bool _failed = false;
     static bool _silent = false;
+    static bool _restart = true;
+    static bool _background = false;
     static bool _uninstallMode = false;
 
     [STAThread]
@@ -59,6 +63,8 @@ class Installer
             if (a.Equals("/S", StringComparison.OrdinalIgnoreCase) ||
                 a.Equals("/silent", StringComparison.OrdinalIgnoreCase))
                 _silent = true;
+            if (a.Equals("/norestart", StringComparison.OrdinalIgnoreCase)) _restart = false;
+            if (a.Equals("/background", StringComparison.OrdinalIgnoreCase)) _background = true;
             if (a.Equals("/uninstall", StringComparison.OrdinalIgnoreCase))
                 _uninstallMode = true;
         }
@@ -85,13 +91,15 @@ class Installer
 
         if (_silent)
         {
+            // The app closes by itself, which also removes its temporary files.
+            for (int i = 0; i < 100 && IsRunning(); i++) Thread.Sleep(200);
             DoInstall(null, null);
-            if (_failed) return 1;
-            // Relaunch after update — use explorer.exe so the app runs as standard user
-            string launcherPath = Path.Combine(_installDir, "starwork.exe");
-            if (File.Exists(launcherPath))
+            // Relaunch after update — use explorer.exe so the app runs as standard user.
+            // Also after a failure: then the version from before is still there.
+            string launcherPath = Path.Combine(_installDir, _background ? "starwork-app.exe" : "starwork.exe");
+            if (_restart && File.Exists(launcherPath))
                 Process.Start("explorer.exe", "\"" + launcherPath + "\"");
-            return 0;
+            return _failed ? 1 : 0;
         }
 
         return RunGui(false);
@@ -779,13 +787,17 @@ class Installer
             // Extract starwork-app.exe
             Report(onStatus, "Copying files...");
             Report(onProgress, 20);
-            File.WriteAllBytes(Path.Combine(_installDir, "starwork-app.exe"), payloads[0]);
+            string app = Path.Combine(_installDir, "starwork-app.exe"), launcher = Path.Combine(_installDir, "starwork.exe");
+            // Both are written beside the old ones first, so a full disk cannot leave half a program.
+            File.WriteAllBytes(app + ".new", payloads[0]);
+            File.WriteAllBytes(launcher + ".new", payloads[1]);
             Report(onProgress, 60);
 
             // Extract starwork.exe (launcher)
             Report(onStatus, "Copying files...");
             Report(onProgress, 65);
-            File.WriteAllBytes(Path.Combine(_installDir, "starwork.exe"), payloads[1]);
+            Swap(app);
+            Swap(launcher);
             Report(onProgress, 70);
 
             // Extract star.ico
@@ -797,7 +809,9 @@ class Installer
             Report(onStatus, "Creating uninstaller...");
             Report(onProgress, 75);
             string selfPath = Process.GetCurrentProcess().MainModule.FileName;
-            File.Copy(selfPath, Path.Combine(_installDir, "uninstall.exe"), true);
+            string uninstaller = Path.Combine(_installDir, "uninstall.exe");
+            if (!String.Equals(Path.GetFullPath(selfPath), uninstaller, StringComparison.OrdinalIgnoreCase))
+                File.Copy(selfPath, uninstaller, true);
             Report(onProgress, 78);
 
             // Create shortcuts
@@ -884,6 +898,10 @@ class Installer
                 }
             }
 
+            // The Starwork browser profile with its sign-ins, and downloaded updates.
+            string data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), APP_NAME);
+            try { if (Directory.Exists(data)) Directory.Delete(data, true); } catch { }
+
             // Schedule self-deletion (delete uninstall.exe after this process exits)
             string uninstallerPath = Path.Combine(_installDir, "uninstall.exe");
             string batPath = Path.Combine(Path.GetTempPath(), "starwork_uninstall.bat");
@@ -907,6 +925,34 @@ class Installer
     //========================================================
     // HELPERS
     //========================================================
+    static void Swap(string path)
+    {
+        for (int i = 0; ; i++)
+        {
+            try
+            {
+                if (File.Exists(path)) File.Replace(path + ".new", path, null);
+                else File.Move(path + ".new", path);
+                return;
+            }
+            // A virus scanner or a program that is just ending may hold the old file for a moment.
+            catch (IOException) { if (i == 40) throw; }
+            catch (UnauthorizedAccessException) { if (i == 40) throw; }
+            Thread.Sleep(250);
+        }
+    }
+
+    static bool IsRunning()
+    {
+        foreach (string name in new [] { "starwork", "starwork-app" })
+            foreach (var p in Process.GetProcessesByName(name))
+                try {
+                    if (String.Equals(Path.GetDirectoryName(p.MainModule.FileName), _installDir, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                } catch { }
+        return false;
+    }
+
     static void KillProcesses()
     {
         string[] names = { "starwork", "starwork-app", "Starwork" };

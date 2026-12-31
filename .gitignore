@@ -1,12 +1,5 @@
-__pycache__/
-*.pyc
-dist/
-build/
-*.exe
-*.nupkg
-tesseract/
-.venv/
-venv/
-*.log
-bridge.json
+Starwork-Setup.exe
 starwork-app.spec
+build/
+dist/
+tesseract/

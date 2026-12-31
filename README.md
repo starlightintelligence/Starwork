@@ -1,12 +1,14 @@
-# Starwork 2.1 for Windows
+# Starwork 2.2 for Windows
 
 Starwork connects a Windows PC to [Starlight](https://starlightapp.org/chat). The desktop app runs with your Windows account's permissions. Review each request before approving it.
 
-[Download the Windows installer](https://github.com/starlightintelligence/Starwork/releases/download/v2.1.0/Starwork-Setup.exe) · [Release notes and checksum](https://github.com/starlightintelligence/Starwork/releases/tag/v2.1.0)
+[Download the Windows installer](https://github.com/starlightintelligence/Starwork/releases/download/v2.2.0/Starwork-Setup.exe) · [Release notes and checksum](https://github.com/starlightintelligence/Starwork/releases/tag/v2.2.0)
 
 ## Upgrade
 
-Close Starwork, download Starwork-Setup.exe and check its SHA-256 against the release. Run the installer. A PC that 2.0 remembered stays paired, 1.2.2 has to pair again. This beta is unsigned and does not update itself: Starwork looks for new versions on startup and offers the download.
+Close Starwork, download Starwork-Setup.exe and check its SHA-256 against the release. Run the installer. A PC that 2.0 or 2.1 remembered stays paired, 1.2.2 has to pair again. This beta is unsigned.
+
+From 2.2 on Starwork updates itself. It looks for a new version every three hours, downloads the installer from this repository and runs it only if its size and SHA-256 are the ones starlightapp.org names. It installs while the window is in the tray or minimized and nothing has happened for ten minutes, or when you quit. **Restart to update** does it at once. Turn it off under **Settings → Update automatically**.
 
 ## Connect a PC
 
@@ -22,7 +24,7 @@ Close Starwork, download Starwork-Setup.exe and check its SHA-256 against the re
 - Create DOCX paragraphs, tab-separated XLSX rows, PPTX slides or a PDF. Replace matching text runs in Office files or append pages to a PDF. Advanced Office formatting, formulas and embedded objects may not survive conversion. Use copies for important documents. Ask Agent to deliver an existing Starlight file to your folder.
 - Use **Workflows → Record** to collect supported successful actions. **Add a click** samples a named button, menu item or link after a countdown. Finish, remove steps or edit them as text, and save the file locally. **Copy for Starlight** places a prompt on the clipboard for review in Starlight. Review the data before pasting it. Workflow files can contain paths, searches and document text.
 - On Flare and Nova, use Windows accessibility controls, OCR and coordinate actions. To share your desktop, choose **Share screen** on the PC and **View screen** in the browser. This sends reduced snapshots of all monitors through Starlight while viewed, for up to 15 minutes. Close sensitive windows first.
-- **Settings → Browser extension → Set up** opens a folder. Use Load unpacked in Chrome or Edge and enter the extension ID in Starwork. When an Agent browser request is waiting, open the extension on the intended tab. Review the origin and action. Keep the popup open until the result returns. Each request requires a separate choice. Navigation can close the popup before the result arrives.
+- On Flare and Nova, Starlight can browse in the **Starwork browser**: its own window of your Chrome, Edge or Brave with a separate profile. Your normal browser, its sign-ins and history stay out of it. Starlight opens pages, reads them, clicks, types and presses keys there. In Ask mode you see each action and its site first, and can allow reads of one site for the task or 15 minutes. Password, one-time-code and card fields are never read or filled. To let Starlight use an account, sign in yourself under **Settings → Starwork browser → Open**. **Clear data** closes the window and deletes that profile. While the window is open, other programs of your Windows account could also control it.
 
 ## Privacy and permissions
 
@@ -30,8 +32,8 @@ Orbit and higher support local tools. Flare and Nova add desktop automation. In 
 
 ## Build and check
 
-Use Windows x64, Python 3.12 and the .NET Framework C# compiler. Install the dependencies with `python -m pip install -r requirements.txt pyinstaller`. Provide Tesseract with its DLLs and English trained data under `tesseract/` or pass `-OCR` to `build.ps1`. Run `python -m unittest test_dashboard test_projects`, then `./build.ps1`. The script compiles the app, launcher and installer, then runs the packaged self-test.
+Use Windows x64, Python 3.12 and the .NET Framework C# compiler. Install the dependencies with `python -m pip install -r requirements.txt pyinstaller`. Provide Tesseract with its DLLs and English trained data under `tesseract/` or pass `-OCR` to `build.ps1`. Run `python -m unittest test_dashboard test_projects test_actions test_updater test_browser`, then `./build.ps1`. The script compiles the app, launcher and installer, then runs the packaged self-test.
 
 The window is `dashboard.py` (Qt, PySide6) with its look in `theme.py`. The bundled Instrument Sans and Instrument Serif fonts are under the SIL Open Font License (`assets/fonts`).
 
-Run from source with `python main.py`. For the terminal interface, use `python main.py --console --cwd "C:\Projects"`. The optional browser extension needs the installed executable.
+Run from source with `python main.py`. For the terminal interface, use `python main.py --console --cwd "C:\Projects"`.

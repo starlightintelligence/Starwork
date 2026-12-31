@@ -50,10 +50,11 @@ from client import BridgeClient
 from theme import Ask, Dot, Elided, Switch, ask, button, card, label, line, tell
 from version import APP_VERSION
 
-LATEST = "https://github.com/starlightintelligence/Starwork/releases/latest"
 CHAT = "https://starlightapp.org/chat"
 CODE = re.compile("[a-f0-9]{16}")
 SHARE_SECONDS = 900
+UPDATE_SECONDS = 3 * 3600  # How often to look for a new version.
+QUIET_SECONDS = 600  # How long nothing may have happened before an update installs itself.
 
 MODES = {
     "ask": "Asks before each action",
@@ -252,11 +253,14 @@ class Window(QWidget):
         self.queue = queue.Queue(350)
         self.client = self.job = self.tray = self.hud = None
         self.next_code = None  # Pair with this once the old connection has ended.
-        self.recording = self.quitting = False
+        self.recording = self.quitting = self.updating = False
         self.steps, self.rows = [], {}
         self.waiting = set()  # The rows of requests that need an answer.
         self.waiting_for = self.last_output = ""
-        self.release = LATEST
+        self.release = None  # A newer version, once its installer is here and checked.
+        self.last_work = time.monotonic()
+        self.look_again = threading.Event()
+        self.asked_for_update = False
 
         self.setObjectName("window")
         self.setAttribute(Qt.WA_StyledBackground)
@@ -325,9 +329,7 @@ class Window(QWidget):
             self.nav.append(item)
             box.addWidget(item)
         box.addStretch(1)
-        self.update_button = button(
-            "Update available", lambda: webbrowser.open(self.release), "primary"
-        )
+        self.update_button = button("Restart to update", self.update_now, "primary")
         self.update_button.hide()
         box.addWidget(self.update_button)
         box.addSpacing(8)
@@ -630,9 +632,16 @@ class Window(QWidget):
         )
         self.version_text = choice(
             inside,
-            "Updates",
-            "Version " + APP_VERSION,
-            button("Check now", self.look_for_update),
+            "Version",
+            APP_VERSION,
+            button("Check for updates", self.look_for_update),
+        )
+        self.auto_update = option(
+            inside,
+            "Update automatically",
+            "Installs new versions when Starwork isn't in use, or when you quit.",
+            cfg.get("auto_update", True),
+            self.set_auto_update,
         )
         box.addWidget(frame)
 
@@ -655,7 +664,11 @@ class Window(QWidget):
         text.setSpacing(1)
         text.addWidget(label("Only these windows"))
         text.addWidget(
-            label("One exact window title per line. Leave it empty for all.", "small")
+            label(
+                "One exact window title per line. Leave it empty for all. "
+                "Add “Starwork browser” to allow browsing.",
+                "small",
+            )
         )
         inside.addLayout(text)
         self.apps = QPlainTextEdit("\n".join(cfg.get("app_allowlist", [])))
@@ -680,9 +693,10 @@ class Window(QWidget):
         )
         choice(
             inside,
-            "Browser extension",
-            "Lets Starlight act on a tab you choose in Chrome or Edge.",
-            button("Set up", self.extension),
+            "Starwork browser",
+            "Starlight browses in its own window. Your normal browser and its sign-ins stay out of it.",
+            button("Open", self.open_browser),
+            button("Clear data", self.clear_browser),
         )
         box.addWidget(frame)
 
@@ -850,6 +864,8 @@ class Window(QWidget):
             self.code.setText("" if code == "saved" else code)
             self.connect_pc()
         self.show_state()
+        if self.may_update():
+            self.update_now()
 
     def handle(self, kind, value):
         if kind == "overlay":
@@ -884,8 +900,9 @@ class Window(QWidget):
         elif kind == "diff":
             self.diff.setPlainText(value)
         elif kind == "update":
+            self.release = value
             self.update_button.show()
-            self.version_text.setText(f"Version {APP_VERSION}. {value} is available.")
+            self.version_text.setText(f"{APP_VERSION}. {value['version']} is ready to install.")
         elif kind == "version":
             self.version_text.setText(value)
         elif kind == "captured":
@@ -903,6 +920,7 @@ class Window(QWidget):
                     self.windowIcon(),
                 )
         elif kind == "started":
+            self.last_work = time.monotonic()
             key, action, detail = value
             self.rows[key] = self.add_row(
                 ACTIONS.get(action, "Unknown action"), detail, "Working…", theme.ACCENT
@@ -913,10 +931,14 @@ class Window(QWidget):
             self.record_result(msg, status)
         elif kind == "finished":
             self.finish(*value)
+        elif kind == "message":
+            if self.tray:
+                self.tray.showMessage(str(value[0])[:100], str(value[1])[:400], self.windowIcon())
         elif kind == "notice":
             self.note(value)
 
     def finish(self, key, status):
+        self.last_work = time.monotonic()
         row = self.rows.pop(key, None)
         if row:
             row.show_state(*OUTCOMES.get(status or "", OUTCOMES["error"]))
@@ -945,6 +967,7 @@ class Window(QWidget):
                     "pairing_code",
                     "resume",
                     "callback",
+                    "notify",
                     "auto_allow_automation",
                 )
             }
@@ -1003,6 +1026,7 @@ class Window(QWidget):
                 resume=resume,
                 remember=bool(resume) or self.remember.isChecked(),
                 callback=self.emit,
+                notify=lambda: bool(self.tray) and QSystemTrayIcon.supportsMessages(),
             )
         )
         self.client.continue_work()
@@ -1134,52 +1158,110 @@ class Window(QWidget):
 
     def look_for_update(self):
         self.version_text.setText("Checking…")
+        self.asked_for_update = True
+        self.look_again.set()
 
-        def look():
-            import updater
+    def set_auto_update(self, on):
+        self.remember_setting("auto_update", on)
+        if on:
+            self.look_again.set()
 
-            release = updater.check_for_update()
-            if release:
-                self.emit("update", release["tag_name"])
-            else:
-                self.emit("version", f"Version {APP_VERSION}. No newer version found.")
+    def find_update(self):
+        """Runs beside the window. The installer is fetched and checked before anything is offered."""
+        import updater
 
-        threading.Thread(target=look, daemon=True).start()
+        asked, self.asked_for_update = self.asked_for_update, False
+        if not getattr(sys, "frozen", False) or not (asked or self.cfg.get("auto_update", True)):
+            return self.emit("version", APP_VERSION) if asked else None
+        try:
+            release = updater.check()
+            if not release:
+                return self.emit("version", f"{APP_VERSION}. This is the newest version.") if asked else None
+            self.emit("version", f"{APP_VERSION}. Downloading {release['version']}…")
+            updater.download(release)
+            self.emit("update", release)
+        except Exception:
+            self.emit("version", f"{APP_VERSION}. Couldn't get the update." if asked else APP_VERSION)
 
-    def extension(self):
-        from browser_link import register
-        import shutil
+    def out_of_sight(self):
+        return bool(self.tray) and (not self.isVisible() or self.isMinimized())
 
-        folder = config.CONFIG_DIR / "extension"
-        shutil.copytree(Path(__file__).parent / "extension", folder, dirs_exist_ok=True)
-        os.startfile(folder)
-        field = QLineEdit()
-        field.setPlaceholderText("Extension ID")
-        if (
-            Ask(
-                self,
-                "Set up the browser extension",
-                "1. Open the extensions page in Chrome or Edge and turn on Developer mode.\n"
-                "2. Choose Load unpacked and pick the folder that just opened.\n"
-                "3. Copy the extension's ID and paste it here.",
-                "Connect",
-                field=field,
-            ).exec()
-            and field.text().strip()
+    def may_update(self):
+        """Only when nobody would notice: nothing runs or waits, and nothing would be lost."""
+        if not self.release or self.updating or not self.cfg.get("auto_update", True):
+            return False
+        c = self.client
+        if c and c.connected and (
+            not self.cfg.get("device") or c.paused or c.sharing or c.tasks or c._pending_approval_futures
+            or c.project and c.project.history
         ):
+            return False
+        return (
+            self.cfg.get("update_tried") != self.release["version"]
+            and self.out_of_sight()
+            and not QApplication.activeModalWidget()
+            and not self.recording
+            and not self.steps
+            and not self.code.text()
+            and time.monotonic() - self.last_work > QUIET_SECONDS
+        )
+
+    def update_now(self):
+        c = self.client
+        if c and c.tasks and not ask(
+            self, "Update now?", "Starlight is working on this PC. Restarting stops that.", "Restart"
+        ):
+            return
+        if self.start_installer(restart=True):
+            self.quit()
+        else:
+            self.release = None
+            self.update_button.hide()
+            self.version_text.setText(f"{APP_VERSION}. The update couldn't start. Check for updates again.")
+
+    def start_installer(self, restart):
+        import updater
+
+        hidden = self.out_of_sight()
+        # Tried once by itself. If it fails, only the button tries again.
+        self.cfg["update_tried"] = self.release["version"]
+        if restart and hidden:
+            self.cfg["start_hidden"] = True
+        self.save()
+        self.updating = updater.install(self.release, restart, hidden)
+        if not self.updating and self.cfg.pop("start_hidden", None):
+            self.save()
+        return self.updating
+
+    def open_browser(self):
+        self.with_browser("show", "The Starwork browser couldn't open. It needs Chrome, Edge or Brave.")
+
+    def clear_browser(self):
+        if ask(
+            self,
+            "Clear the Starwork browser?",
+            "Its window closes, and its sign-ins, cookies and history are deleted. "
+            "Your normal browser isn't touched.",
+            "Clear",
+            danger=True,
+        ):
+            self.with_browser("clear", "The browser data couldn't be deleted. Close its window and try again.")
+
+    def with_browser(self, action, trouble):
+        import browser
+
+        async def run():
             try:
-                register(field.text().strip())
-                tell(
-                    self,
-                    "Extension connected",
-                    "Click its toolbar button when a browser action is waiting.",
-                )
+                good = await getattr(browser, action)()
             except Exception:
-                tell(
-                    self,
-                    "That didn't work",
-                    "Check the ID, and use the installed Starwork app.",
-                )
+                good = False
+            if good is False:
+                self.emit("notice", trouble)
+            elif action == "clear":
+                self.emit("notice", "Starwork browser cleared")
+
+        if self.loop.is_running():
+            asyncio.run_coroutine_threadsafe(run(), self.loop)
 
     def undo(self):
         c = self.client
@@ -1418,10 +1500,10 @@ class Window(QWidget):
             )
         except Exception:
             self.emit("notice", "Ctrl+Alt+End is unavailable. Use the Stop button.")
-        import updater
-
-        if release := updater.check_for_update():
-            self.emit("update", release["tag_name"])
+        while not self.quitting:
+            self.find_update()
+            self.look_again.wait(UPDATE_SECONDS)
+            self.look_again.clear()
 
     def closeEvent(self, event):
         if self.test or self.quitting:
@@ -1445,6 +1527,14 @@ class Window(QWidget):
             self.job.cancel()
         if self.tray:
             self.tray.hide()
+        if (
+            self.release
+            and not self.updating
+            and self.cfg.get("auto_update", True)
+            and self.cfg.get("update_tried") != self.release["version"]
+        ):
+            self.start_installer(restart=False)
+        self.look_again.set()
         QApplication.quit()
 
 
@@ -1527,7 +1617,11 @@ def start(settings, link=None, background=False, ready=lambda: None):
     if single.hand_over(code or "show"):
         ready()
         return
+    hidden = settings.pop("start_hidden", False)  # An update of a window that was in the tray.
     window = Window(settings, reconnect=not code)
+    if hidden:
+        window.save()
+        background = True
 
     def asked(text):
         window.pair_from_link(text) if text else window.bring_up()
@@ -1549,7 +1643,10 @@ def smoke():
 
     assert callable(websockets.connect)
     assert pywinauto.Desktop(backend="uia")
-    assert (Path(__file__).parent / "extension" / "popup.js").exists()
+    import browser, launch, updater
+
+    assert isinstance(browser.programs(), list) and updater.numbers(APP_VERSION)
+    assert launch.launch("no-such-program-starwork")["reason"] == "not_found"
     from project import Project
     import tempfile
 

@@ -6,7 +6,7 @@ import sys
 icon, ocr = os.environ["STARWORK_ICON"], os.environ["STARWORK_OCR"]
 a = Analysis(
     ["main.py"],
-    datas=[(icon, "."), (ocr, "tesseract"), ("extension", "extension"), ("assets", "assets")],
+    datas=[(icon, "."), (ocr, "tesseract"), ("assets", "assets")],
     hiddenimports=[
         "pywinauto.controls.uiawrapper",
         "pywinauto.controls.uia_controls",

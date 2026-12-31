@@ -19,16 +19,6 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
-if (
-    __name__ == "__main__"
-    and len(sys.argv) > 1
-    and sys.argv[1].startswith("chrome-extension://")
-):
-    from browser_link import native
-
-    native()
-    sys.exit()
-
 import auth
 import config as config_module
 import permissions
@@ -222,8 +212,11 @@ def main():
         return
     ui.render_banner()
     _signal_ready()
-    # Check for updates before connecting
-    updater.run_update_check()
+    try:
+        if release := updater.check():
+            ui.render_info(f"Starwork {release['version']} is available. The desktop window installs it.")
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
 
     # Determine auth method: pairing code, API key, or interactive prompt
     pairing_code = args.code
