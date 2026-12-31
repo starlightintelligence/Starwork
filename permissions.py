@@ -24,7 +24,7 @@ VALID_MODES = [MODE_READONLY, MODE_ASK, MODE_AUTO]
 
 # OS automation action types
 OS_ACTIONS = {
-    "os_screenshot", "os_click", "os_type", "os_key", "os_hotkey",
+    "os_control", "os_browser", "os_screenshot", "os_click", "os_type", "os_key", "os_hotkey",
     "os_scroll", "os_move", "os_drag", "os_find_image", "os_find_text",
     "os_list_windows", "os_focus_window", "os_get_active_window",
 }
@@ -128,7 +128,7 @@ def check_permission(mode: str, action: str, detail: str) -> bool:
 
 def should_ask_permission(mode: str, action: str) -> bool:
     """Read-only permits approved reads only, never a write or command."""
-    sensitive = action in ("read", "list", "process_list", "clipboard_get", "os_screenshot")
+    sensitive = action in ("project_read", "read", "list", "process_list", "clipboard_get", "os_screenshot")
     if mode == MODE_READONLY:
         return sensitive
     if mode != MODE_ASK or _auto_allow_session:

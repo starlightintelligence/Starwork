@@ -1,94 +1,35 @@
-# Starwork (beta)
+# Starwork 2.0 for Windows
 
-**Starwork is in beta.** It is the open-source desktop bridge for [Starlight](https://starlightapp.org), the large AI laboratory. Starwork connects Starlight to your own Windows PC over a WebSocket, so Starlight's models can run commands, work with files, and automate system actions on your machine, with permission checks you control.
+Starwork connects a Windows PC to [Starlight](https://starlightapp.org/chat). The desktop app runs with your Windows account's permissions. Review each request before approving it.
 
-- Website: https://starlightapp.org/starwork
-- Source: https://github.com/starlightintelligence/Starwork
-- License: MIT (see [LICENSE](LICENSE))
+[Download the Windows installer](https://github.com/starlightintelligence/Starwork/releases/download/v2.0.0/Starwork-Setup.exe) · [Release notes and checksum](https://github.com/starlightintelligence/Starwork/releases/tag/v2.0.0)
 
-## Download (beta)
+## Upgrade from 1.2.2
 
-**Starwork-Setup.exe, version 1.2.2 (beta), 20 December 2026**
+Close Starwork, download Starwork-Setup.exe and check its SHA-256 against the release. Run the installer and pair again. This beta is unsigned. Version 1.2.2 will not install it automatically. The dashboard checks for new versions on startup and offers a manual download.
 
-Download: https://github.com/starlightintelligence/Starwork/releases/download/v1.2.2/Starwork-Setup.exe
+## Connect a PC
 
-Release page: https://github.com/starlightintelligence/Starwork/releases/tag/v1.2.2 Size: 72,706,270 bytes
-- SHA-256: `6b07dba425cf45d34e196f2d6c9e169876cd7bf66e0e5b67835f0ca0bb7e6c87`
+1. Open Starwork from Starlight chat. Choose **Ask** or **Read-only** before pairing. Use **Connect Starwork** on the same computer and verify the matching code, or enter the code in the desktop window. Never pair with someone else's code.
+2. For automatic reconnection, tick **Remember this PC** before entering the code manually. Windows protects the device credential. It expires with the authorizing session. Signing out of that session, revoking the PC or resetting the account's sessions ends access. Reconnect after changing a folder or settings.
+3. Choose **Agent mode** in a personal chat. Select the Starwork badge to switch PCs, view status or revoke access. A running tool cannot switch machines. The selected PC applies to the account.
+4. In the desktop window, **Pause** holds further actions. **Stop** or Ctrl+Alt+End also requests cancellation. Resume locally. Escape interrupts supported automation. An action already underway may partially complete. Check actual results before retrying.
 
-Verify the SHA-256 after downloading and before running the installer.
+## Try a task
 
-## Quick start from source
+- Choose a folder while disconnected. Ask for an inventory, duplicate report, a phrase search, an exact text patch or a batch of file moves. The optional local search cache lives in memory. Search checks up to 5,000 entries and 64 MB per scan, with up to 100 results. It skips hidden folders and reads bounded text excerpts.
+- Review the **Changes** tab before approving. Undo restores the last supported edit if the affected files have not changed. Ten changes are kept in memory per client. The 2 MB project limit applies to individual files. Moves copy file contents, so filesystem metadata can change. Keep backups. Undo does not cover commands, clicks or external services.
+- Create DOCX paragraphs, tab-separated XLSX rows, PPTX slides or a PDF. Replace matching text runs in Office files or append pages to a PDF. Advanced Office formatting, formulas and embedded objects may not survive conversion. Use copies for important documents. Ask Agent to deliver an existing Starlight file to your folder.
+- Use **Workflows → Teach** to collect supported successful actions. **Capture** samples a named button, menu item or link after a countdown. Finish, edit and save the JSON locally. **Copy to Agent** places a prompt on the clipboard for review in Starlight. Review the data before pasting it. Workflow files can contain paths, searches and document text.
+- On Nova, use Windows accessibility controls, OCR and coordinate actions. To share your desktop, enable **Share screen** on the PC and **View screen** in the browser. This sends reduced snapshots of all monitors through Starlight while viewed, for up to 15 minutes. Close sensitive windows first.
+- **Settings → Browser extension** opens a folder. Use Load unpacked in Chrome or Edge and enter the extension ID in Starwork. When an Agent browser request is waiting, open the extension on the intended tab. Review the origin and action. Keep the popup open until the result returns. Each request requires a separate choice. Navigation can close the popup before the result arrives.
 
-1. Install dependencies:
+## Privacy and permissions
 
-```bash
-pip install -r requirements.txt
-```
+Orbit and higher support local tools. Nova adds desktop automation. In Ask mode, you can allow reads in the selected folder or supported window for the current task or 15 minutes. Clear grants on the PC. The folder limits direct file operations. Shell commands and GUI actions can affect other locations. Auto mode grants broad access. Do not use it for unfamiliar tasks. Avoid working with credentials, payment data and private material. Approved tool results can leave the computer.
 
-2. Run the bridge:
+## Build and check
 
-```bash
-python main.py
-```
+Use Windows x64, Python 3.12 and the .NET Framework C# compiler. Install the dependencies with `python -m pip install -r requirements.txt pyinstaller`. Provide Tesseract with its DLLs and English trained data under `tesseract/` or pass `-OCR` to `build.ps1`. Run `python -m unittest test_projects`, then `./build.ps1`. The script compiles the app, launcher and installer, then runs the packaged self-test.
 
-3. On first run you will be prompted for:
-   - Your Starlight API key (get one from Starlight Studio > API Keys)
-   - Permission mode (read-only / ask per command / auto-approve)
-
-4. Once connected, chat with Starlight in your browser. The models will use `local_*` tools to run commands on your PC.
-
-## Command-line options
-
-```
-python main.py --mode auto --key <your-api-key> --server wss://starlightapp.org
-```
-
-- `--mode`: `readonly`, `ask`, or `auto`
-- `--key`: Your Starlight API key
-- `--server`: Server URL (default: wss://starlightapp.org)
-- `--cwd`: Default working directory
-
-## Permission modes
-
-1. **Read-only**: Starlight can read files and list directories, but cannot execute commands or write files.
-2. **Ask per command**: Starwork prompts you (y/n) before each action.
-3. **Auto-approve**: All actions are approved automatically. Use with caution.
-
-## Build the installer from source (Windows)
-
-```bat
-build.bat
-```
-
-This installs the Python dependencies, builds the app with Nuitka, compiles the C# launcher and installer, and packages `Starwork-Setup.exe`.
-
-## Config file
-
-Stored at `~/.starlight/bridge.json`:
-
-```json
-{
-  "api_key": "<your-api-key>",
-  "server_url": "wss://starlightapp.org",
-  "mode": "ask",
-  "default_cwd": "C:\\Users\\you"
-}
-```
-
-## How it works
-
-1. Starwork opens a WebSocket to `wss://starlightapp.org/api/local/bridge`.
-2. When you chat with Starlight, the model detects the bridge is connected and gets `local_*` tools.
-3. The model calls `local_exec`, `local_write`, and similar tools; the server routes these to your bridge over the WebSocket.
-4. Starwork executes them locally, with permission checks, and sends the results back.
-5. The model uses the results and continues.
-
-Connect GitHub directly in Starlight for repository work. Use Starwork to run commands on your own PC.
-
-## Beta status
-
-Starwork is beta software. Expect rough edges, keep the permission mode on **ask** unless you fully trust the task, and report problems via https://starlightapp.org/support.
-
-## License
-
-MIT. Copyright (c) 2026 Kuzey Aral and the Starlight team. See [LICENSE](LICENSE).
+Run from source with `python main.py`. For the terminal interface, use `python main.py --console --cwd "C:\Projects"`. The optional browser extension needs the installed executable.

@@ -1,3 +1,3 @@
 """Starwork version — single source of truth."""
 
-APP_VERSION = "1.2.2"
+APP_VERSION = "2.0.0"

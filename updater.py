@@ -143,7 +143,7 @@ def run_update_check():
 
     if not installer:
         return
-    # The current published v1.2.2 installer has no Authenticode signature.
+    # Unsigned releases require a manual download.
     # Remain fail-closed until releases are publisher-signed and the trusted
     # signing certificate thumbprint is explicitly configured.
     if not os.environ.get("STARWORK_SIGNER_THUMBPRINT", "").strip():

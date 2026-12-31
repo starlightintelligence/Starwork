@@ -15,7 +15,10 @@ def Text(value, **kwargs):
     return RichText(cleaned, **kwargs)
 
 
-console = Console()
+import sys
+if hasattr(sys.stdout, "reconfigure") and not sys.stdout.isatty():
+    sys.stdout.reconfigure(encoding="utf-8",errors="replace")
+console = Console(legacy_windows=False)
 
 # Starlight brand colors (gray-blue palette)
 SL_BLUE = "#6d8cc0"

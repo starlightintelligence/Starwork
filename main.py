@@ -13,6 +13,16 @@ import os
 import subprocess
 import sys
 
+if (
+    __name__ == "__main__"
+    and len(sys.argv) > 1
+    and sys.argv[1].startswith("chrome-extension://")
+):
+    from browser_link import native
+
+    native()
+    sys.exit()
+
 import auth
 import config as config_module
 import permissions
@@ -27,7 +37,8 @@ def parse_args():
         description="Starwork — Local agent connection for Starlight AI",
     )
     parser.add_argument(
-        "--mode", choices=permissions.VALID_MODES,
+        "--mode",
+        choices=permissions.VALID_MODES,
         help="Permission mode: readonly, ask, or auto",
     )
     parser.add_argument(
@@ -46,6 +57,9 @@ def parse_args():
         "--code",
         help="Pairing code from the browser (alternative to --key)",
     )
+    parser.add_argument("--pair-link")
+    parser.add_argument("--console", action="store_true")
+    parser.add_argument("--self-test", action="store_true")
     return parser.parse_args()
 
 
@@ -54,6 +68,7 @@ def _is_admin() -> bool:
     try:
         if sys.platform == "win32":
             import ctypes
+
             return ctypes.windll.shell32.IsUserAnAdmin() != 0
         else:
             return os.geteuid() == 0
@@ -65,6 +80,7 @@ def _debug_log(msg: str):
     """Write a debug message to the launcher log file."""
     try:
         import tempfile
+
         log_path = os.path.join(tempfile.gettempdir(), "starwork-launcher.log")
         with open(log_path, "a", encoding="utf-8") as f:
             f.write(f"[app] {msg}\n")
@@ -85,6 +101,7 @@ def _signal_ready():
     try:
         import ctypes
         from ctypes import wintypes
+
         kernel32 = ctypes.windll.kernel32
 
         # Proper 64-bit handle declarations (default restype=c_int truncates on 64-bit)
@@ -110,6 +127,23 @@ def _signal_ready():
 
 def main():
     """Entry point."""
+    args = parse_args()
+    if args.pair_link:
+        import re
+
+        if len(sys.argv) != 3 or not re.fullmatch(
+            "starwork://pair/[a-f0-9]{16}/?", args.pair_link
+        ):
+            return
+    if args.self_test:
+        from dashboard import smoke
+
+        smoke()
+        return
+    if sys.platform == "win32":
+        import ctypes
+
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(-4)
     # Set console window title
     if sys.platform == "win32":
         os.system("title Starwork")
@@ -131,7 +165,6 @@ def main():
                 pass
             sys.exit(1)
 
-    args = parse_args()
     config = config_module.load_config()
 
     # Apply CLI overrides
@@ -156,6 +189,13 @@ def main():
     # network round-trip.
     _signal_ready()
 
+    if sys.platform == "win32" and not (args.console or args.code or args.key):
+        from dashboard import start
+
+        if args.pair_link:
+            config["server_url"] = "wss://starlightapp.org"
+        start(config, args.pair_link)
+        return
     # Check for updates before connecting
     updater.run_update_check()
 
@@ -190,7 +230,6 @@ def main():
 
     # Connect using whichever method we have
     if pairing_code:
-        ui.render_info(f"Pairing code: {pairing_code}")
         ui.render_info("Connecting...")
         config["pairing_code"] = pairing_code
         config["api_key"] = ""
@@ -214,7 +253,7 @@ def main():
         config["mode"] = "ask"
 
     # Save config
-    config_module.save_config(config)
+    # Credentials supplied for this run stay in memory.
 
     # Apply automation config to permissions
     if config.get("auto_allow_automation"):

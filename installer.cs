@@ -38,7 +38,7 @@ class Installer
     static readonly Color LINE = Color.FromRgb(0x27, 0x35, 0x4f);
 
     const string APP_NAME = "Starwork";
-    const string APP_VERSION = "1.2.2";
+    const string APP_VERSION = "2.0.0";
     const string APP_PUBLISHER = "Starlight AI";
     const string APP_URL = "https://starlightapp.org/starwork";
     const string MAGIC = "STWRKPKG";
@@ -825,6 +825,14 @@ class Installer
             }
             catch { }
 
+            try {
+                Registry.CurrentUser.DeleteSubKeyTree(@"Software\Classes\starwork", false);
+                using (var run = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true))
+                    if (run != null) run.DeleteValue("Starwork", false);
+                foreach (string brand in new [] { @"Google\Chrome", @"Microsoft\Edge", "Chromium" })
+                    Registry.CurrentUser.DeleteSubKeyTree(@"Software\" + brand + @"\NativeMessagingHosts\org.starlightapp.starwork", false);
+            } catch { }
+
             // Remove files (except uninstall.exe which is running)
             string[] files = Directory.GetFiles(_installDir);
             string selfPath = Process.GetCurrentProcess().MainModule.FileName;
@@ -868,7 +876,11 @@ class Installer
             {
                 foreach (var p in Process.GetProcessesByName(name))
                 {
-                    try { p.Kill(); p.WaitForExit(3000); } catch { }
+                    try {
+                        if (String.Equals(Path.GetDirectoryName(p.MainModule.FileName), _installDir, StringComparison.OrdinalIgnoreCase)) {
+                            p.Kill(); p.WaitForExit(3000);
+                        }
+                    } catch { }
                 }
             }
             catch { }
@@ -896,6 +908,13 @@ class Installer
     {
         try
         {
+            using (var protocol = Registry.CurrentUser.CreateSubKey(@"Software\Classes\starwork"))
+            {
+                protocol.SetValue("", "URL:Starwork Pairing");
+                protocol.SetValue("URL Protocol", "");
+                using (var command = protocol.CreateSubKey(@"shell\open\command"))
+                    command.SetValue("", "\"" + Path.Combine(_installDir,"starwork-app.exe") + "\" --pair-link \"%1\"");
+            }
             string keyPath = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\" + APP_NAME;
             using (var key = Registry.CurrentUser.CreateSubKey(keyPath))
             {

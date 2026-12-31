@@ -12,10 +12,10 @@ import base64
 import io
 import os
 import sys
-import time
 
 try:
     import pyautogui
+
     pyautogui.FAILSAFE = True
     pyautogui.PAUSE = 0.1
 except ImportError:
@@ -40,7 +40,9 @@ except ImportError:
 
 # Auto-configure pytesseract to use bundled Tesseract if available
 if pytesseract is not None:
-    _tesseract_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tesseract")
+    _tesseract_dir = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "tesseract"
+    )
     if sys.platform == "win32":
         _tesseract_bin = os.path.join(_tesseract_dir, "tesseract.exe")
     else:
@@ -68,9 +70,15 @@ import permissions
 def _check_available() -> dict | None:
     """Check if automation dependencies are available."""
     if pyautogui is None:
-        return {"status": "error", "error": "pyautogui not installed. Run: pip install pyautogui"}
+        return {
+            "status": "error",
+            "error": "pyautogui not installed. Run: pip install pyautogui",
+        }
     if Image is None:
-        return {"status": "error", "error": "Pillow not installed. Run: pip install Pillow"}
+        return {
+            "status": "error",
+            "error": "Pillow not installed. Run: pip install Pillow",
+        }
     return None
 
 
@@ -86,6 +94,7 @@ def _window_at(x, y):
     # topmost window at the point, including when another window overlaps.
     import ctypes
     from ctypes import wintypes
+
     api = ctypes.windll.user32
     api.WindowFromPoint.argtypes = [wintypes.POINT]
     api.WindowFromPoint.restype = wintypes.HWND
@@ -101,9 +110,13 @@ def _check_input_target(*points):
     if not window or not permissions.target_allowed("os_key", "", window.title):
         raise PermissionError("Active window is not allowed")
     for x, y in points:
-        if (type(x) is not int or type(y) is not int
-                or not window.left <= x < window.right or not window.top <= y < window.bottom
-                or _window_at(x, y) != window._hWnd):
+        if (
+            type(x) is not int
+            or type(y) is not int
+            or not window.left <= x < window.right
+            or not window.top <= y < window.bottom
+            or _window_at(x, y) != window._hWnd
+        ):
             raise PermissionError("Pointer target is not the allowed window")
 
 
@@ -135,15 +148,19 @@ async def execute_screenshot(region: str = "") -> dict:
         return err
 
     try:
-        if region:
-            parts = [int(p.strip()) for p in region.split(",")]
-            if len(parts) == 4:
-                shot = pyautogui.screenshot(region=(parts[0], parts[1], parts[2], parts[3]))
-            else:
-                shot = pyautogui.screenshot()
-        else:
-            shot = pyautogui.screenshot()
+        from PIL import ImageGrab
 
+        box = None
+        if region:
+            x, y, w, h = [int(p.strip()) for p in region.split(",")]
+            if min(w, h) <= 0 or w * h > 20000000:
+                raise ValueError()
+            box = (x, y, x + w, y + h)
+        shot = ImageGrab.grab(bbox=box, all_screens=True)
+        if not box:
+            import ctypes
+
+            x, y = (ctypes.windll.user32.GetSystemMetrics(n) for n in (76, 77))
         buf = io.BytesIO()
         shot.save(buf, format="PNG")
         img_data = base64.b64encode(buf.getvalue()).decode("utf-8")
@@ -154,6 +171,7 @@ async def execute_screenshot(region: str = "") -> dict:
             "status": "ok",
             "image": img_data,
             "mime_type": "image/png",
+            "origin": [x, y],
             "width": shot.width,
             "height": shot.height,
         }
@@ -207,17 +225,41 @@ async def execute_type(text: str, interval: float = 0.0) -> dict:
         return err
 
     try:
-        display = text[:50] + ("..." if len(text) > 50 else "")
-        overlay.update_text(f"Typing: {display}")
-        if permissions.get_app_allowlist():
-            for char in text:
-                _check_input_target()
-                pyautogui.typewrite(char, interval=interval, _pause=False)
-        else:
-            pyautogui.typewrite(text, interval=interval)
-        win = _get_active_window_title()
-        audit_log.log_action("type", f'"{display}"', win)
-        return {"status": "ok", "text": text}
+        overlay.update_text(f"Typing {len(text)} characters")
+        window = gw.getActiveWindow() if gw else None
+        start_pointer = pyautogui.position()
+        for char in text:
+            cur = pyautogui.position()
+            if (
+                isinstance(cur, tuple)
+                and abs(cur[0] - start_pointer[0]) + abs(cur[1] - start_pointer[1]) > 18
+            ):
+                overlay._on_esc()
+                return {"status": "aborted"}
+            if overlay.is_aborted():
+                return {"status": "aborted"}
+            _check_input_target()
+            if window and getattr(gw.getActiveWindow(), "_hWnd", None) != window._hWnd:
+                return {"status": "aborted"}
+            if sys.platform == "win32" and char not in ("\n", "\t"):
+                from pywinauto.win32functions import SendInput
+                from pywinauto.win32structures import INPUT
+                import ctypes
+
+                raw = char.encode("utf-16-le")
+                for i in range(0, len(raw), 2):
+                    for flags in (4, 6):
+                        event = INPUT()
+                        event.type = 1
+                        event.ki.wScan = int.from_bytes(raw[i : i + 2], "little")
+                        event.ki.dwFlags = flags
+                        if not SendInput(1, ctypes.byref(event), ctypes.sizeof(event)):
+                            raise OSError()
+            else:
+                pyautogui.write(char, _pause=False)
+            await asyncio.sleep(max(0, min(interval, 1)))
+        audit_log.log_action("type", f"{len(text)} characters")
+        return {"status": "ok"}
     except Exception as e:
         return {"status": "error", "error": str(e)}
 
@@ -331,7 +373,9 @@ async def execute_move(x: int, y: int) -> dict:
         return {"status": "error", "error": str(e)}
 
 
-async def execute_drag(x1: int, y1: int, x2: int, y2: int, duration: float = 0.5) -> dict:
+async def execute_drag(
+    x1: int, y1: int, x2: int, y2: int, duration: float = 0.5
+) -> dict:
     """Drag from one point to another.
 
     Args:
@@ -353,7 +397,29 @@ async def execute_drag(x1: int, y1: int, x2: int, y2: int, duration: float = 0.5
         _check_input_target((x1, y1), (x2, y2))
         pyautogui.moveTo(x1, y1)
         _check_input_target((x1, y1), (x2, y2))
-        pyautogui.dragTo(x2, y2, duration=duration)
+        if not 0 <= duration <= 10:
+            raise ValueError()
+        steps = max(1, int(duration * 40))
+        try:
+            pyautogui.mouseDown(_pause=False)
+            last = (x1, y1)
+            for step in range(1, steps + 1):
+                pointer = pyautogui.position()
+                if abs(pointer[0] - last[0]) + abs(pointer[1] - last[1]) > 18:
+                    overlay._on_esc()
+                    return {"status": "aborted"}
+                if overlay.is_aborted():
+                    return {"status": "aborted"}
+                point = (
+                    round(x1 + (x2 - x1) * step / steps),
+                    round(y1 + (y2 - y1) * step / steps),
+                )
+                _check_input_target(point)
+                pyautogui.moveTo(*point, _pause=False)
+                last = point
+                await asyncio.sleep(duration / steps)
+        finally:
+            pyautogui.mouseUp(_pause=False)
         audit_log.log_action("drag", f"({x1},{y1})->({x2},{y2})")
         return {"status": "ok", "x1": x1, "y1": y1, "x2": x2, "y2": y2}
     except Exception as e:
@@ -378,7 +444,10 @@ async def execute_find_image(image_b64: str, confidence: float = 0.8) -> dict:
         return err
 
     if cv2 is None or np is None:
-        return {"status": "error", "error": "opencv-python-headless not installed. Run: pip install opencv-python-headless numpy"}
+        return {
+            "status": "error",
+            "error": "opencv-python-headless not installed. Run: pip install opencv-python-headless numpy",
+        }
 
     try:
         if len(image_b64) > 4 * 1024 * 1024:
@@ -387,7 +456,9 @@ async def execute_find_image(image_b64: str, confidence: float = 0.8) -> dict:
         with Image.open(io.BytesIO(template_bytes), formats=["PNG", "JPEG"]) as source:
             if source.width * source.height > 16_000_000:
                 return {"status": "error", "error": "Template dimensions too large"}
-            template = cv2.cvtColor(np.asarray(source.convert("RGB")), cv2.COLOR_RGB2BGR)
+            template = cv2.cvtColor(
+                np.asarray(source.convert("RGB")), cv2.COLOR_RGB2BGR
+            )
 
         screenshot = pyautogui.screenshot()
         screen_np = np.array(screenshot)
@@ -404,11 +475,23 @@ async def execute_find_image(image_b64: str, confidence: float = 0.8) -> dict:
         if max_val >= confidence:
             cx = max_loc[0] + tw // 2
             cy = max_loc[1] + th // 2
-            audit_log.log_action("find_image", f"found at ({cx}, {cy}) conf={max_val:.2f}")
-            return {"status": "ok", "found": True, "x": cx, "y": cy, "confidence": round(max_val, 3)}
+            audit_log.log_action(
+                "find_image", f"found at ({cx}, {cy}) conf={max_val:.2f}"
+            )
+            return {
+                "status": "ok",
+                "found": True,
+                "x": cx,
+                "y": cy,
+                "confidence": round(max_val, 3),
+            }
         else:
             audit_log.log_action("find_image", f"not found (best={max_val:.2f})")
-            return {"status": "ok", "not_found": True, "best_confidence": round(max_val, 3)}
+            return {
+                "status": "ok",
+                "not_found": True,
+                "best_confidence": round(max_val, 3),
+            }
     except Exception as e:
         return {"status": "error", "error": str(e)}
 
@@ -430,11 +513,24 @@ async def execute_find_text(text: str) -> dict:
         return err
 
     if pytesseract is None:
-        return {"status": "error", "error": "pytesseract not installed. Run: pip install pytesseract (also requires Tesseract OCR engine on your OS)"}
+        return {
+            "status": "error",
+            "error": "pytesseract not installed. Run: pip install pytesseract (also requires Tesseract OCR engine on your OS)",
+        }
 
     try:
         screenshot = pyautogui.screenshot()
-        data = pytesseract.image_to_data(screenshot, output_type=pytesseract.Output.DICT)
+        data = await asyncio.to_thread(
+            pytesseract.image_to_data,
+            screenshot,
+            lang="eng+tur"
+            if os.path.exists(
+                os.path.join(os.environ.get("TESSDATA_PREFIX", ""), "tur.traineddata")
+            )
+            else "eng",
+            output_type=pytesseract.Output.DICT,
+            timeout=12,
+        )
 
         text_lower = text.lower()
         for i in range(len(data["text"])):
@@ -448,7 +544,7 @@ async def execute_find_text(text: str) -> dict:
                 h = data["height"][i]
                 cx = x + w // 2
                 cy = y + h // 2
-                audit_log.log_action("find_text", f'"{text}" at ({cx}, {cy})')
+                audit_log.log_action("find_text")
                 return {
                     "status": "ok",
                     "found": True,
@@ -461,7 +557,7 @@ async def execute_find_text(text: str) -> dict:
                     "matched_word": word,
                 }
 
-        audit_log.log_action("find_text", f'"{text}" not found')
+        audit_log.log_action("find_text")
         return {"status": "ok", "not_found": True}
     except Exception as e:
         return {"status": "error", "error": str(e)}
@@ -474,7 +570,10 @@ async def execute_list_windows() -> dict:
         dict with a list of window info dicts.
     """
     if gw is None:
-        return {"status": "error", "error": "pygetwindow not installed or not supported on this platform. Run: pip install pygetwindow"}
+        return {
+            "status": "error",
+            "error": "pygetwindow not installed or not supported on this platform. Run: pip install pygetwindow",
+        }
 
     try:
         windows = gw.getAllWindows()
@@ -482,14 +581,16 @@ async def execute_list_windows() -> dict:
         for w in windows:
             if not w.title.strip():
                 continue
-            result.append({
-                "title": w.title,
-                "left": w.left,
-                "top": w.top,
-                "width": w.width,
-                "height": w.height,
-                "is_active": False,
-            })
+            result.append(
+                {
+                    "title": w.title,
+                    "left": w.left,
+                    "top": w.top,
+                    "width": w.width,
+                    "height": w.height,
+                    "is_active": False,
+                }
+            )
         return {"status": "ok", "windows": result}
     except Exception as e:
         return {"status": "error", "error": str(e)}
@@ -502,17 +603,26 @@ async def execute_focus_window(title: str, exact: bool = False) -> dict:
         title: Window title to search for (case-insensitive partial match).
     """
     if gw is None:
-        return {"status": "error", "error": "pygetwindow not installed or not supported on this platform"}
+        return {
+            "status": "error",
+            "error": "pygetwindow not installed or not supported on this platform",
+        }
 
     try:
         title_lower = title.lower()
         windows = gw.getAllWindows()
         for w in windows:
-            if (title_lower == w.title.lower() if exact else title_lower in w.title.lower()):
+            if (
+                title_lower == w.title.lower()
+                if exact
+                else title_lower in w.title.lower()
+            ):
                 try:
                     w.activate()
                 except Exception:
                     pass
+                if getattr(gw.getActiveWindow(), "_hWnd", None) != w._hWnd:
+                    return {"status": "error", "error": "Focus did not change"}
                 audit_log.log_action("focus_window", w.title)
                 return {"status": "ok", "title": w.title}
         return {"status": "ok", "not_found": True}
@@ -527,7 +637,10 @@ async def execute_get_active_window() -> dict:
         dict with active window title and bounds.
     """
     if gw is None:
-        return {"status": "error", "error": "pygetwindow not installed or not supported on this platform"}
+        return {
+            "status": "error",
+            "error": "pygetwindow not installed or not supported on this platform",
+        }
 
     try:
         w = gw.getActiveWindow()

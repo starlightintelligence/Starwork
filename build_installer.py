@@ -28,6 +28,8 @@ def main():
     app_exe = os.path.join(dist, "starwork-app.exe")
     launcher_exe = os.path.join(dist, "starwork.exe")
     icon_file = os.path.join(base, "..", "star.ico")
+    if os.path.exists(os.path.join(base,"star.ico")):
+        icon_file = os.path.join(base,"star.ico")
     output = os.path.join(base, "Starwork-Setup.exe")
 
     # Verify inputs exist

@@ -4,8 +4,8 @@ import asyncio
 import json
 import os
 import platform
+import time
 import ssl
-import sys
 from urllib.parse import urlencode, urlparse
 
 import websockets
@@ -25,6 +25,7 @@ def _get_overlay():
     global _overlay
     if _overlay is None:
         import overlay as _overlay_mod
+
         _overlay = _overlay_mod
     return _overlay
 
@@ -34,6 +35,7 @@ def _get_automation():
     global _automation
     if _automation is None:
         import automation as _automation_mod
+
         _automation = _automation_mod
     return _automation
 
@@ -53,38 +55,81 @@ class BridgeClient:
         self.mode = config.get("mode", "ask")
         self.default_cwd = config.get("default_cwd", "")
         self.machine_name = platform.node()
+        self.paused = self.sharing = self.connected = False
+        self.watch_until = self.share_until = 0
+        self.tasks, self.grants = {}, {}
+        self.activity = ""
+        self.project = None
+        self.pending_changes = {}
+        self.stops = {}
+        self.lock = asyncio.Lock()
+        self.callback = config.get("callback", lambda *args: None)
+        self.resume = config.get("resume", "")
+        self.ws = None
+        if self.default_cwd:
+            from project import Project
+
+            self.project = Project(self.default_cwd)
+            self.project.index_enabled = config.get("index_enabled", False)
         self._running = False
         self._reconnect_delay = 1.0
         self._max_reconnect_delay = 30.0
         # Pending approval decisions: request_id -> asyncio.Future
         self._pending_approval_futures: dict[str, asyncio.Future] = {}
 
+    def interrupt(self, action="stop"):
+        self.paused = True
+        self.sharing = False
+        self.grants.clear()
+        permissions.set_auto_allow(False)
+        if action == "stop":
+            _get_overlay()._abort_event.set()
+            _get_overlay().hide()
+            for task in list(self.tasks.values()):
+                task.cancel()
+
+    def continue_work(self):
+        _get_overlay().reset_abort()
+        self.paused = False
+
     def _build_ws_url(self) -> str:
         """Build the WebSocket URL with auth and metadata."""
         base = self.server_url.rstrip("/")
         ws_url = base.replace("https://", "wss://").replace("http://", "ws://")
-        params = {"mode": self.mode, "machine": self.machine_name}
-        if self.pairing_code:
-            params["code"] = self.pairing_code
+        params = {
+            "mode": self.mode,
+            "machine": self.machine_name,
+            "protocol": "2",
+            "remember": "1" if self.config.get("remember") else "0",
+        }
         return f"{ws_url}/api/local/bridge?{urlencode(params)}"
 
     def _auth_headers(self):
+        name = (
+            "additional_headers"
+            if int(websockets.__version__.split(".")[0]) >= 14
+            else "extra_headers"
+        )
         if self.pairing_code:
-            return {}
-        name = "additional_headers" if int(websockets.__version__.split(".")[0]) >= 14 else "extra_headers"
-        return {name: {"Authorization": f"Bearer {self.api_key}"}}
+            return {name: {"X-Starwork-Code": self.pairing_code}}
+        return {name: {"Authorization": f"Bearer {self.resume or self.api_key}"}}
 
     async def run(self):
         """Main loop — connect, handle messages, reconnect on disconnect."""
+        if not self.server_url.startswith(("https://", "wss://")) and urlparse(
+            self.server_url
+        ).hostname not in {"127.0.0.1", "localhost", "::1"}:
+            raise ValueError("Secure server required")
         self._running = True
         attempt = 0
 
         while self._running:
+            monitor = None
             try:
                 url = self._build_ws_url()
                 ui.render_info(f"Connecting to {self.server_url}...")
                 ssl_ctx = None
-                if self.server_url.startswith("wss://"):
+                if url.startswith("wss://"):
                     # Mirror auth.py: verify TLS for every non-loopback host.
                     # The WebSocket handshake carries the user's API token (or a
                     # pairing code) and the bridge executes OS automation on
@@ -93,13 +138,16 @@ class BridgeClient:
                     # bridge commands. Self-signed local deployments opt out
                     # explicitly with STARWORK_INSECURE_TLS=1.
                     ssl_ctx = ssl.create_default_context()
-                    host = (urlparse(self.server_url).hostname or "")
-                    insecure = os.environ.get("STARWORK_INSECURE_TLS", "").strip().lower() in ("1", "true", "yes")
+                    host = urlparse(self.server_url).hostname or ""
+                    insecure = os.environ.get(
+                        "STARWORK_INSECURE_TLS", ""
+                    ).strip().lower() in ("1", "true", "yes")
                     if host in ("localhost", "127.0.0.1", "::1") or insecure:
                         ssl_ctx.check_hostname = False
                         ssl_ctx.verify_mode = ssl.CERT_NONE
                 async with websockets.connect(
                     url,
+                    max_size=5_000_000,
                     ping_interval=30,
                     ping_timeout=10,
                     close_timeout=5,
@@ -110,24 +158,37 @@ class BridgeClient:
                     self._reconnect_delay = 1.0
                     attempt = 0
 
-                    # Wait for server to send resolved mode (from pairing code)
-                    try:
-                        first_msg = await asyncio.wait_for(ws.recv(), timeout=10)
-                        data = json.loads(first_msg)
-                        if data.get("type") == "connected" and data.get("mode"):
-                            self.mode = data["mode"]
-                    except (asyncio.TimeoutError, json.JSONDecodeError, Exception):
-                        pass
+                    data = json.loads(await asyncio.wait_for(ws.recv(), timeout=12))
+                    if (
+                        data.get("type") != "connected"
+                        or data.get("mode") not in permissions.VALID_MODES
+                    ):
+                        raise ValueError()
+                    self.mode = data["mode"]
+                    self.connected = True
+                    self.ws = ws
+                    self.callback("connected", self.mode)
+                    if data.get("resume"):
+                        self.resume, self.pairing_code = data["resume"], None
+                        self.callback("resume", self.resume)
+                    from desktop import status
 
-                    ui.render_status(True, self.server_url, self.mode, self.machine_name)
+                    monitor = asyncio.create_task(status(self, ws))
+                    ui.render_status(
+                        True, self.server_url, self.mode, self.machine_name
+                    )
                     print()  # blank line
 
                     # Send initial status
-                    await ws.send(json.dumps({
-                        "type": "status",
-                        "mode": self.mode,
-                        "machine_name": self.machine_name,
-                    }))
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "status",
+                                "mode": self.mode,
+                                "machine_name": self.machine_name,
+                            }
+                        )
+                    )
 
                     # Handle messages — each tool request runs as a task
                     # so the loop can still receive approval_decision messages
@@ -149,6 +210,20 @@ class BridgeClient:
                         if msg_type == "pong":
                             continue
 
+                        if msg_type == "control":
+                            action = msg.get("action")
+                            if action in ("stop", "pause"):
+                                self.interrupt(action)
+                            elif action in ("view", "hide"):
+                                self.watch_until = (
+                                    time.monotonic() + 4 if action == "view" else 0
+                                )
+                            continue
+                        if msg_type == "cancel":
+                            task = self.tasks.get(msg.get("id"))
+                            if task:
+                                task.cancel()
+                            continue
                         # Handle approval decision inline (must not be blocked by tool tasks)
                         if msg_type == "approval_decision":
                             await self._handle_approval_decision(msg)
@@ -156,7 +231,18 @@ class BridgeClient:
 
                         # Tool requests run concurrently so the loop keeps receiving
                         if msg.get("id"):
-                            task = asyncio.create_task(self._handle_tool_request(ws, msg))
+                            if len(self.tasks) >= 12 or msg["id"] in self.tasks:
+                                await ws.send(
+                                    json.dumps({"id": msg["id"], "status": "blocked"})
+                                )
+                                continue
+                            task = asyncio.create_task(
+                                self._handle_tool_request(ws, msg)
+                            )
+                            self.tasks[msg["id"]] = task
+                            task.add_done_callback(
+                                lambda t, key=msg["id"]: self.tasks.pop(key, None)
+                            )
                             _pending_tasks.add(task)
                             task.add_done_callback(_pending_tasks.discard)
 
@@ -164,12 +250,31 @@ class BridgeClient:
                 ui.render_disconnect()
             except ConnectionClosed as e:
                 ui.render_disconnect()
-                ui.render_info(f"Connection closed: {e}")
+                if e.rcvd and e.rcvd.code in (4401, 4403):
+                    self.callback("forget", "")
+                    break
             except Exception as e:
-                ui.render_error(f"Connection error: {e}")
+                self.callback(
+                    "notice", "Connection unavailable. Check pairing and network."
+                )
+                if getattr(getattr(e, "response", None), "status_code", 0) == 403:
+                    if self.resume:
+                        self.callback("forget", "")
+                    break
             except KeyboardInterrupt:
                 break
 
+            finally:
+                self.connected = self.sharing = False
+                self.ws = None
+                self.callback("disconnected", "")
+                self.grants.clear()
+                permissions.set_auto_allow(False)
+                tasks = [*self.tasks.values()] + ([monitor] if monitor else [])
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                self.tasks.clear()
             if not self._running:
                 break
 
@@ -181,7 +286,9 @@ class BridgeClient:
 
             # Reconnect with backoff
             attempt += 1
-            self._reconnect_delay = min(self._reconnect_delay * 2, self._max_reconnect_delay)
+            self._reconnect_delay = min(
+                self._reconnect_delay * 2, self._max_reconnect_delay
+            )
             ui.render_reconnecting(attempt, self._reconnect_delay)
             try:
                 await asyncio.sleep(self._reconnect_delay)
@@ -191,6 +298,9 @@ class BridgeClient:
     async def stop(self):
         """Stop the client."""
         self._running = False
+        self.interrupt()
+        if self.ws:
+            await self.ws.close()
 
     async def _handle_approval_decision(self, msg):
         """Handle an approval decision from the web UI."""
@@ -198,26 +308,92 @@ class BridgeClient:
         approved = msg.get("approved", False)
         auto_allow = msg.get("auto_allow", False)
 
-        if auto_allow:
-            permissions.set_auto_allow(True)
-
         future = self._pending_approval_futures.pop(request_id, None)
         if future and not future.done():
-            future.set_result({"approved": approved, "auto_allow": auto_allow})
+            if approved and auto_allow and self.mode == "ask":
+                permissions.set_auto_allow(True)
+            future.set_result({"approved": approved, "grant": msg.get("grant")})
 
     async def _handle_tool_request(self, ws, msg):
         """Handle a tool request from the server."""
+        key, kind = msg.get("id", ""), msg.get("type", "")
+        try:
+            if self.paused:
+                await ws.send(json.dumps({"id": key, "status": "blocked"}))
+                return
+            import threading
+
+            self.stops[key] = threading.Event()
+            self.activity = kind
+            self.callback("activity", kind)
+            await self._request(ws, dict(msg))
+        except asyncio.CancelledError:
+            if self.connected:
+                await ws.send(json.dumps({"id": key, "status": "aborted"}))
+            raise
+        except Exception as exc:
+            self.callback("notice", f"{kind} failed ({type(exc).__name__})")
+            if not isinstance(exc, ConnectionClosed):
+                await ws.send(json.dumps({"id": key, "status": "error"}))
+        finally:
+            if key in self.stops:
+                self.stops.pop(key).set()
+            self.activity = ""
+            self.pending_changes.pop(key, None)
+            self._pending_approval_futures.pop(key, None)
+
+    async def _request(self, ws, msg):
         msg_id = msg.get("id", "")
         msg_type = msg.get("type", "")
         ts = ui.now()
 
-        if msg_type.startswith("os_") and not self.config.get("automation_enabled", True):
-            await ws.send(json.dumps({"id": msg_id, "status": "blocked", "reason": "Automation disabled"}))
+        if msg_type.startswith("os_") and not self.config.get(
+            "automation_enabled", True
+        ):
+            await ws.send(
+                json.dumps(
+                    {"id": msg_id, "status": "blocked", "reason": "Automation disabled"}
+                )
+            )
             return
 
         # Build a human-readable detail string for display and permission check
-        detail = self._describe_request(msg)
-        ui.render_command(ts, msg_type, detail)
+        kind = msg_type
+        action = msg.get("action", "")
+        if msg_type == "clipboard" and action == "get":
+            kind = "clipboard_get"
+        if msg_type == "project" and action in (
+            "search",
+            "inventory",
+            "duplicates",
+            "extract",
+            "history",
+        ):
+            kind = "project_read"
+        if (
+            msg_type in ("read", "write", "list", "exec", "app_launch", "project")
+            and self.project
+        ):
+            key = "cwd" if msg_type in ("exec", "app_launch") else "path"
+            msg[key] = str(self.project.path(msg.get(key)))
+        if msg_type == "write":
+            msg["action"] = "write"
+        if msg_type in ("write", "project") and kind != "project_read" and self.project:
+            if self.mode == "readonly" or (msg_type == "project" and action == "write"):
+                await ws.send(json.dumps({"id": msg_id, "status": "blocked"}))
+                return
+            changes = await asyncio.to_thread(self.project.prepare, msg)
+            self.pending_changes[msg_id] = changes
+            detail = self.project.preview(changes, msg)
+            self.callback(
+                "diff",
+                await asyncio.to_thread(
+                    lambda: "\n".join(self.project.diff(changes))[:50000]
+                ),
+            )
+        else:
+            detail = self._describe_request(msg)
+        ui.render_command(ts, msg_type, msg_type)
 
         # App allowlist, enforced BEFORE the approval prompt so that "auto"
         # mode cannot drive an application the user never allowlisted. Checked
@@ -230,101 +406,231 @@ class BridgeClient:
                 active_title = _get_automation()._get_active_window_title()
             except Exception:
                 active_title = ""
-            if not permissions.target_allowed(msg_type, msg.get("title", ""), active_title):
-                reason = "Blocked by the OS automation app allowlist: " + (active_title or detail)
+            if not permissions.target_allowed(
+                msg_type, msg.get("title", ""), active_title
+            ):
+                reason = "Blocked by the OS automation app allowlist: " + (
+                    active_title or detail
+                )
                 ui.render_blocked(reason)
-                await ws.send(json.dumps({
-                    "id": msg_id,
-                    "status": "blocked",
-                    "reason": reason,
-                }))
+                await ws.send(
+                    json.dumps(
+                        {
+                            "id": msg_id,
+                            "status": "blocked",
+                            "reason": reason,
+                        }
+                    )
+                )
                 return
 
         # Check if this action needs interactive approval via web UI
-        if permissions.should_ask_permission(self.mode, msg_type):
-            # Send pending_approval status to server (relayed to web UI)
-            ui.render_pending_approval(msg_type, detail)
-            await ws.send(json.dumps({
-                "id": msg_id,
-                "status": "pending_approval",
-                "action": msg_type,
-                "detail": detail,
-            }))
+        if self.project and msg_type in {
+            "os_type",
+            "os_hotkey",
+            "os_key",
+            "os_control",
+            "os_click",
+            "os_drag",
+            "os_scroll",
+        }:
+            import win32gui
 
-            # Wait for the web UI approval decision
+            msg["_handle"] = win32gui.GetForegroundWindow()
+            detail = win32gui.GetWindowText(msg["_handle"]) + "\n" + detail
+        scope = ""
+        if (
+            self.mode == "ask"
+            and kind in {"read", "list", "project_read"}
+            and self.project
+        ):
+            scope = str(self.project.root)
+        if (
+            self.project
+            and self.mode == "ask"
+            and kind == "os_control"
+            and action in ("inspect", "wait")
+        ):
+            scope = f"{win32gui.GetWindowText(msg['_handle'])} · {msg['_handle']}"
+        allowed = scope and (
+            self.grants.get((scope, msg.get("task")), 0) > time.monotonic()
+            or self.grants.get((scope, "timed"), 0) > time.monotonic()
+        )
+        if not allowed and (
+            permissions.should_ask_permission(self.mode, kind)
+            or self.mode == "ask"
+            and self.project
+            and kind
+            in {
+                "exec",
+                "process_kill",
+                "app_launch",
+                "clipboard",
+                "write",
+                "project",
+                "os_type",
+                "os_browser",
+            }
+        ):
             loop = asyncio.get_event_loop()
             approval_future: asyncio.Future = loop.create_future()
             self._pending_approval_futures[msg_id] = approval_future
+            self.callback("approval", msg_type)
+            # Send pending_approval status to server (relayed to web UI)
+            ui.render_pending_approval(msg_type, msg_type)
+            await ws.send(
+                json.dumps(
+                    {
+                        "id": msg_id,
+                        "status": "pending_approval",
+                        "action": msg_type,
+                        "detail": detail,
+                        "scope": scope,
+                    }
+                )
+            )
 
+            # Wait for the web UI approval decision
             try:
-                decision = await asyncio.wait_for(approval_future, timeout=APPROVAL_TIMEOUT)
+                decision = await asyncio.wait_for(
+                    approval_future, timeout=APPROVAL_TIMEOUT
+                )
             except asyncio.TimeoutError:
                 self._pending_approval_futures.pop(msg_id, None)
                 ui.render_approval_timeout()
-                await ws.send(json.dumps({
-                    "id": msg_id,
-                    "status": "denied",
-                    "reason": "Approval timed out",
-                }))
+                await ws.send(
+                    json.dumps(
+                        {
+                            "id": msg_id,
+                            "status": "denied",
+                            "reason": "Approval timed out",
+                        }
+                    )
+                )
                 return
 
             if not decision.get("approved"):
                 ui.render_denied_by_web()
-                await ws.send(json.dumps({
-                    "id": msg_id,
-                    "status": "denied",
-                    "reason": "User denied this action",
-                }))
+                await ws.send(
+                    json.dumps(
+                        {
+                            "id": msg_id,
+                            "status": "denied",
+                            "reason": "User denied this action",
+                        }
+                    )
+                )
                 return
 
+            if scope and decision.get("grant") in ("task", "timed") and msg.get("task"):
+                key = (scope, "timed" if decision["grant"] == "timed" else msg["task"])
+                self.grants[key] = time.monotonic() + 900
             ui.render_approved()
 
-        else:
+        elif not allowed:
             # Non-interactive permission check (readonly / auto / read-only safe actions)
             allowed = permissions.check_permission(self.mode, msg_type, detail)
             if not allowed:
                 if self.mode == permissions.MODE_READONLY:
                     reason = "Read-only mode: this action is not allowed"
                     ui.render_blocked(reason)
-                    await ws.send(json.dumps({
-                        "id": msg_id,
-                        "status": "blocked",
-                        "reason": reason,
-                    }))
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "id": msg_id,
+                                "status": "blocked",
+                                "reason": reason,
+                            }
+                        )
+                    )
                 else:
                     ui.render_denied("User denied")
-                    await ws.send(json.dumps({
-                        "id": msg_id,
-                        "status": "denied",
-                        "reason": "User denied this action",
-                    }))
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "id": msg_id,
+                                "status": "denied",
+                                "reason": "User denied this action",
+                            }
+                        )
+                    )
                 return
 
+        async with self.lock:
+            if self.paused or self.project and _get_overlay().is_aborted():
+                await ws.send(json.dumps({"id": msg_id, "status": "blocked"}))
+                return
+            if msg.get("_handle"):
+                import win32gui
+
+                if win32gui.GetForegroundWindow() != msg["_handle"]:
+                    await ws.send(json.dumps({"id": msg_id, "status": "blocked"}))
+                    return
+            try:
+                await self._perform(ws, msg, active_title)
+            finally:
+                if msg_type in permissions.OS_ACTIONS:
+                    _get_overlay().hide()
+                    if _get_overlay().is_aborted():
+                        self.paused = True
+
+    async def _perform(self, ws, msg, active_title):
+        msg_id, msg_type = msg["id"], msg["type"]
+        detail = msg_type.replace("_", " ")
+        if msg_type in ("os_click", "os_move", "os_drag"):
+            detail += (
+                " · "
+                + str(msg.get("x", msg.get("x1")))
+                + ", "
+                + str(msg.get("y", msg.get("y1")))
+            )
         # Show overlay for OS automation actions
         is_os_action = msg_type in permissions.OS_ACTIONS
         if is_os_action:
             overlay_mod = _get_overlay()
-            overlay_mod.show(detail)
+            if msg_type not in {
+                "os_screenshot",
+                "os_find_text",
+                "os_find_image",
+                "os_list_windows",
+                "os_get_active_window",
+            }:
+                overlay_mod.show(detail)
             if overlay_mod.is_aborted():
                 ui.render_denied("Aborted (ESC)")
-                await ws.send(json.dumps({
-                    "id": msg_id,
-                    "status": "aborted",
-                    "reason": "Automation aborted by user (ESC)",
-                }))
+                await ws.send(
+                    json.dumps(
+                        {
+                            "id": msg_id,
+                            "status": "aborted",
+                            "reason": "Automation aborted by user (ESC)",
+                        }
+                    )
+                )
                 overlay_mod.hide()
                 return
 
         # Execute the request
-        if (active_title is not None and msg_type in ("os_type", "os_key", "os_hotkey")
-                and _get_automation()._get_active_window_title() != active_title):
-            result = {"status": "blocked", "reason": "Focused window changed during approval"}
+        if (
+            active_title is not None
+            and msg_type in ("os_type", "os_key", "os_hotkey")
+            and _get_automation()._get_active_window_title() != active_title
+        ):
+            result = {
+                "status": "blocked",
+                "reason": "Focused window changed during approval",
+            }
         else:
             result = await self._execute_request(msg)
 
-        # Hide overlay after OS action
-        if is_os_action:
-            _get_overlay().hide()
+        self.callback(
+            "result",
+            (msg, "failed" if result.get("exit_code") else result.get("status")),
+        )
+        if self.project:
+            import audit_log
+
+            audit_log.log_action(msg_type, result.get("status"))
 
         # Display result
         status = result.get("status", "error")
@@ -357,7 +663,9 @@ class BridgeClient:
                 path = result.get("path", "")
                 for e in entries[:30]:
                     marker = "[DIR]" if e.get("is_dir") else "[FILE]"
-                    ui.render_output(f"{marker} {e.get('name', '')} ({e.get('size', '')})")
+                    ui.render_output(
+                        f"{marker} {e.get('name', '')} ({e.get('size', '')})"
+                    )
                 if len(entries) > 30:
                     ui.render_output(f"... ({len(entries)} entries total)")
                 ui.render_success(extra=path)
@@ -374,6 +682,11 @@ class BridgeClient:
     def _describe_request(self, msg: dict) -> str:
         """Build a human-readable description of a request for display."""
         msg_type = msg.get("type", "")
+        if msg_type in ("project", "os_control", "os_browser"):
+            return json.dumps(
+                {k: v for k, v in msg.items() if k not in ("id", "task", "payload")},
+                ensure_ascii=False,
+            )
         if msg_type == "exec":
             cmd = msg.get("command", "")
             cwd = msg.get("cwd", "")
@@ -397,7 +710,11 @@ class BridgeClient:
             return msg.get("command", "")
         elif msg_type == "clipboard":
             action = msg.get("action", "get")
-            return f"clipboard set {json.dumps(msg.get('content', ''))}" if action == "set" else f"clipboard {action}"
+            return (
+                f"clipboard set {json.dumps(msg.get('content', ''))}"
+                if action == "set"
+                else f"clipboard {action}"
+            )
         elif msg_type == "notify":
             return f"{msg.get('title', '')}: {msg.get('message', '')}"
         elif msg_type == "os_screenshot":
@@ -442,11 +759,41 @@ class BridgeClient:
             automation_mod = _get_automation()
 
         try:
+            signal = self.stops.get(msg["id"])
+
+            def stopped():
+                return (
+                    self.paused
+                    or (signal and signal.is_set())
+                    or _get_overlay().is_aborted()
+                )
+
+            if msg["id"] in self.pending_changes:
+                return await asyncio.to_thread(
+                    self.project.commit,
+                    self.pending_changes[msg["id"]],
+                    msg.get("action") == "undo",
+                    stopped,
+                )
+            if msg_type == "project":
+                output = await asyncio.to_thread(self.project.scan, msg, stopped)
+                return {"status": "ok", "result": output}
+            if msg_type == "os_control":
+                from desktop import controls
+
+                result = await asyncio.to_thread(controls, msg, stopped, msg["_handle"])
+                return {"status": "ok", "result": result}
+            if msg_type == "os_browser":
+                from browser_link import request
+
+                return await request(msg, stopped)
             if msg_type == "exec":
                 return await executor.execute_exec(
                     command=msg.get("command", ""),
                     cwd=msg.get("cwd", ""),
                     timeout=msg.get("timeout", 30),
+                    output=lambda t: self.callback("output", t),
+                    stopped=stopped,
                 )
             elif msg_type == "write":
                 return await executor.execute_write(
@@ -539,7 +886,8 @@ class BridgeClient:
                 return await automation_mod.execute_list_windows()
             elif msg_type == "os_focus_window":
                 return await automation_mod.execute_focus_window(
-                    title=msg.get("title", ""), exact=bool(permissions.get_app_allowlist()),
+                    title=msg.get("title", ""),
+                    exact=bool(permissions.get_app_allowlist()),
                 )
             elif msg_type == "os_get_active_window":
                 return await automation_mod.execute_get_active_window()

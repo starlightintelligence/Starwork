@@ -9,3 +9,4 @@ tesseract/
 venv/
 *.log
 bridge.json
+starwork-app.spec
