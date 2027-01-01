@@ -1,6 +1,6 @@
 """UI module for Starwork — clean, minimalistic terminal display.
 
-Inspired by Claude Code. Colors: white, gray, Starlight gray-blue (#6d8cc0).
+Colors: white, gray, Starlight gray-blue (#6d8cc0).
 """
 
 from datetime import datetime
