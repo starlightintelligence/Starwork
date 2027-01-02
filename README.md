@@ -1,8 +1,8 @@
-# Starwork 2.2 for Windows
+# Starwork 2.2.1 for Windows
 
 Starwork connects a Windows PC to [Starlight](https://starlightapp.org/chat). The desktop app runs with your Windows account's permissions. Review each request before approving it.
 
-[Download the Windows installer](https://github.com/starlightintelligence/Starwork/releases/download/v2.2.0/Starwork-Setup.exe) · [Release notes and checksum](https://github.com/starlightintelligence/Starwork/releases/tag/v2.2.0)
+[Download the Windows installer](https://github.com/starlightintelligence/Starwork/releases/download/v2.2.1/Starwork-Setup.exe) · [Release notes and checksum](https://github.com/starlightintelligence/Starwork/releases/tag/v2.2.1)
 
 ## Upgrade
 
