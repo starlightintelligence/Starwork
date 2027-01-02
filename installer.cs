@@ -42,7 +42,7 @@ class Installer
     static readonly Color LINE = Color.FromRgb(0x27, 0x35, 0x4f);
 
     const string APP_NAME = "Starwork";
-    const string APP_VERSION = "2.2.0";
+    const string APP_VERSION = "2.2.1";
     const string APP_PUBLISHER = "Starlight AI";
     const string APP_URL = "https://starlightapp.org/starwork";
     const string MAGIC = "STWRKPKG";
