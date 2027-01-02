@@ -47,6 +47,7 @@ exe = EXE(
     [],
     name="starwork-app",
     icon=icon,
+    version=os.path.join(SPECPATH, "dist", "Starwork.version"),
     console=False,  # A console program would open an empty terminal behind the window.
     upx=False,
 )

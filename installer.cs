@@ -1,8 +1,7 @@
 // Starwork Installer — Custom WPF self-extracting installer
 // with Starlight dark theme (deep navy #0d1428, accent blue #6d8cc0).
 //
-// The starwork-app.exe and starwork.exe payloads are appended to this exe.
-// At runtime, the installer reads its own file to extract them.
+// Managed resources keep payloads separate from the Authenticode certificate.
 //
 // Usage:
 //   Starwork-Setup.exe          — GUI install
@@ -45,7 +44,6 @@ class Installer
     const string APP_VERSION = "2.2.1";
     const string APP_PUBLISHER = "Starlight AI";
     const string APP_URL = "https://starlightapp.org/starwork";
-    const string MAGIC = "STWRKPKG";
 
     static Window _window;
     static string _installDir;
@@ -714,46 +712,21 @@ class Installer
     //========================================================
     static byte[][] ReadPayloads()
     {
-        string selfPath = Process.GetCurrentProcess().MainModule.FileName;
-        byte[] selfBytes = File.ReadAllBytes(selfPath);
-
-        // Read metadata from the end of the file
-        // Format: [payload1][payload2][payload3][len1(8)][len2(8)][len3(8)][magic(8)]
-        int metaSize = 8 * 3 + 8; // 3 lengths + magic = 32 bytes
-        if (selfBytes.Length < metaSize)
-            return null;
-
-        // Read magic
-        byte[] magicBytes = new byte[8];
-        Array.Copy(selfBytes, selfBytes.Length - 8, magicBytes, 0, 8);
-        string magic = Encoding.ASCII.GetString(magicBytes);
-        if (magic != MAGIC)
-            return null;
-
-        // Read lengths (little-endian, 8 bytes each)
-        long len1 = BitConverter.ToInt64(selfBytes, selfBytes.Length - 8 - 24);
-        long len2 = BitConverter.ToInt64(selfBytes, selfBytes.Length - 8 - 16);
-        long len3 = BitConverter.ToInt64(selfBytes, selfBytes.Length - 8 - 8);
-
-        long totalPayload = len1 + len2 + len3;
-        long payloadStart = selfBytes.Length - metaSize - totalPayload;
-        if (payloadStart < 0)
-            return null;
-
-        byte[][] payloads = new byte[3][];
-
-        // Payload 1: starwork-app.exe
-        payloads[0] = new byte[len1];
-        Array.Copy(selfBytes, payloadStart, payloads[0], 0, (int)len1);
-
-        // Payload 2: starwork.exe (launcher)
-        payloads[1] = new byte[len2];
-        Array.Copy(selfBytes, payloadStart + len1, payloads[1], 0, (int)len2);
-
-        // Payload 3: star.ico
-        payloads[2] = new byte[len3];
-        Array.Copy(selfBytes, payloadStart + len1 + len2, payloads[2], 0, (int)len3);
-
+        var assembly = typeof(Installer).Assembly;
+        string[] names = { "starwork-app.exe", "starwork.exe", "star.ico" };
+        var payloads = new byte[names.Length][];
+        for (int i = 0; i < names.Length; i++)
+        {
+            using (Stream stream = assembly.GetManifestResourceStream(names[i]))
+            {
+                if (stream == null || stream.Length == 0) return null;
+                using (var reader = new BinaryReader(stream))
+                {
+                    payloads[i] = reader.ReadBytes(checked((int)stream.Length));
+                    if (payloads[i].Length != stream.Length) return null;
+                }
+            }
+        }
         return payloads;
     }
 

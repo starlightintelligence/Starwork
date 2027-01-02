@@ -32,8 +32,12 @@ Orbit and higher support local tools. Flare and Nova add desktop automation. In 
 
 ## Build and check
 
-Use Windows x64, Python 3.12 and the .NET Framework C# compiler. Install the dependencies with `python -m pip install -r requirements.txt pyinstaller`. Provide Tesseract with its DLLs and English trained data under `tesseract/` or pass `-OCR` to `build.ps1`. Run `python -m unittest test_dashboard test_projects test_actions test_updater test_browser`, then `./build.ps1`. The script compiles the app, launcher and installer, then runs the packaged self-test.
+Use Windows x64, Python 3.12 and the .NET Framework C# compiler. Install the dependencies with `python -m pip install -r requirements.txt pyinstaller`. Provide Tesseract with its DLLs and English trained data under `tesseract/` or pass `-OCR` to `build.ps1`. Run `python -m unittest test_dashboard test_projects test_actions test_updater test_browser`, then `./build.ps1`. The script builds the app and launcher, runs the packaged app self-test, then builds the installer.
 
 The window is `dashboard.py` (Qt, PySide6) with its look in `theme.py`. The bundled Instrument Sans and Instrument Serif fonts are under the SIL Open Font License (`assets/fonts`).
 
 Run from source with `python main.py`. For the terminal interface, use `python main.py --console --cwd "C:\Projects"`.
+
+## Code signing policy
+
+Starwork 2.2.1 is unsigned. The published SHA-256 checks the downloaded bytes against the announced file. No signing service has approved this project. See the [release checks](SIGNING.md) and [privacy policy](https://starlightapp.org/privacy). The desktop client connects to a paid service. Tool output and screen snapshots can leave the device. Automatic updates contact the release service and download files from GitHub.
