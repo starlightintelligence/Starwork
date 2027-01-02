@@ -73,6 +73,7 @@ class BridgeClient:
         self.machine_name = platform.node()
         self.paused = self.sharing = self.connected = False
         self.watch_until = self.share_until = 0
+        self.view_generation = 0
         self.tasks, self.grants = {}, {}
         self.activity = ""
         self.project = None
@@ -232,6 +233,8 @@ class BridgeClient:
                             if action in ("stop", "pause"):
                                 self.interrupt(action)
                             elif action in ("view", "hide"):
+                                if action == "hide" or time.monotonic() >= self.watch_until:
+                                    self.view_generation += 1
                                 self.watch_until = (
                                     time.monotonic() + 4 if action == "view" else 0
                                 )
@@ -284,6 +287,7 @@ class BridgeClient:
 
             finally:
                 self.connected = self.sharing = False
+                self.watch_until = 0
                 self.ws = None
                 self.callback("disconnected", "")
                 self.grants.clear()

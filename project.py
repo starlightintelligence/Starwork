@@ -207,28 +207,48 @@ class Project:
         self.root = target(root, ".")
         self.history = []
         self.index_enabled = False
+        self._index_lock = threading.Lock()
+        self._revision = 0
         self.index = {}
         self.index_size = 0
 
     def path(self, name):
         return target(self.root, name)
 
+    def invalidate(self, paths=None):
+        # A settings change or a file edit may race with a slow document reader.
+        with self._index_lock:
+            self._revision += 1
+            if paths is None:
+                self.index.clear()
+                self.index_size = 0
+            else:
+                for path in paths:
+                    if entry := self.index.pop(path, None):
+                        self.index_size -= len(entry[1])
+
     def indexed_text(self, p):
         if not self.index_enabled:
             return extract(p)
         stat = p.stat()
         key = (stat.st_size, stat.st_mtime_ns, stat.st_ino)
-        if p in self.index and self.index[p][0] == key:
-            return self.index[p][1]
+        with self._index_lock:
+            revision = self._revision
+            entry = self.index.get(p)
+            if self.index_enabled and entry and entry[0] == key:
+                return entry[1]
         text = extract(p)
-        if p in self.index:
-            self.index_size -= len(self.index.pop(p)[1])
-        while self.index and (
-            len(self.index) >= 1000 or self.index_size + len(text) > 4_000_000
-        ):
-            self.index_size -= len(self.index.pop(next(iter(self.index)))[1])
-        self.index[p] = (key, text)
-        self.index_size += len(text)
+        with self._index_lock:
+            if not self.index_enabled or self._revision != revision:
+                return text
+            if old := self.index.pop(p, None):
+                self.index_size -= len(old[1])
+            while self.index and (
+                len(self.index) >= 1000 or self.index_size + len(text) > 4_000_000
+            ):
+                self.index_size -= len(self.index.pop(next(iter(self.index)))[1])
+            self.index[p] = (key, text)
+            self.index_size += len(text)
         return text
 
     def scan(self, msg, stop):
@@ -386,6 +406,8 @@ class Project:
                     if data(p) == new:
                         p.unlink() if old is None else atomic(p, old)
                 raise
+            finally:
+                self.invalidate(p for p, _, _ in done)
             if undo:
                 self.history.pop()
             else:

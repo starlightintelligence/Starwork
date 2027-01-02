@@ -68,6 +68,31 @@ class Projects(unittest.TestCase):
         self.p.commit(change)
         self.assertEqual((self.root / "demo.zip").read_bytes(), b"example")
 
+    def test_index_invalidation_preserves_unrelated_entries(self):
+        self.p.index_enabled = True
+        other = self.root / "other.txt"
+        other.write_bytes(b"other")
+        self.p.indexed_text(other)
+        self.p.indexed_text(self.file)
+        self.p.commit(self.p.prepare(dict(action="patch", path="note.txt", before="önce", content="after")))
+        self.assertEqual(set(self.p.index), {other})
+        self.assertEqual(self.p.index_size, 5)
+        self.assertEqual(self.p.indexed_text(self.file), "after")
+        self.p.commit(self.p.prepare({"action":"undo"}), True)
+        self.assertEqual(set(self.p.index), {other})
+
+    def test_clear_during_extraction_does_not_repopulate_index(self):
+        from unittest.mock import patch
+        self.p.index_enabled = True
+
+        def read(path):
+            self.p.invalidate()
+            return "first"
+
+        with patch("project.extract", read):
+            self.assertEqual(self.p.indexed_text(self.file), "first")
+        self.assertEqual((self.p.index, self.p.index_size), ({}, 0))
+
     def test_document_round_trip(self):
         for ext in ("docx", "xlsx", "pptx", "pdf"):
             path = "result." + ext

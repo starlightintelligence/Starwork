@@ -1083,6 +1083,7 @@ class Window(QWidget):
             "monitors. Close private windows first.",
             "Share for 15 minutes",
         ):
+            c.watch_until = 0
             c.share_until = time.monotonic() + SHARE_SECONDS
             c.sharing = True
         self.show_state()
@@ -1126,8 +1127,7 @@ class Window(QWidget):
     def drop_index(self):
         project = self.client.project if self.client else None
         if project:
-            project.index.clear()
-            project.index_size = 0
+            project.invalidate()
 
     def set_index(self, on):
         self.remember_setting("index_enabled", on)

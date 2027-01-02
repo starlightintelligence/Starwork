@@ -90,9 +90,9 @@ async def status(client, ws):
 
     last = None
     previous = None
-    sent = 0
+    sent = next_capture = 0
     while True:
-        if client.sharing and client.share_until < time.monotonic():
+        if client.sharing and client.share_until <= time.monotonic():
             client.sharing = False
         current = dict(
             type="status",
@@ -107,23 +107,33 @@ async def status(client, ws):
         if last != current:
             await ws.send(json.dumps(current))
             last = current
-        if (
-            client.sharing
-            and not client.paused
-            and time.monotonic() < client.watch_until
-        ):
+        now = time.monotonic()
+        if not _viewing(client, now):
+            previous = None
+            next_capture = 0
+        elif now >= next_capture:
+            session = (client.share_until, client.view_generation)
             try:
                 image = await asyncio.to_thread(frame)
             except Exception:
-                client.sharing = False
+                if session == (client.share_until, client.view_generation):
+                    client.sharing = False
                 continue
-            if (
-                client.sharing
-                and not client.paused
-                and len(image) < 180000
-                and (image != previous or time.monotonic() - sent > 3)
-            ):
-                previous, sent = image, time.monotonic()
-                await ws.send(json.dumps({"type": "frame", "image": image}))
-            await asyncio.sleep(1.2)
+            now = time.monotonic()
+            if session != (client.share_until, client.view_generation) or not _viewing(client, now):
+                previous = image = None
+                next_capture = 0
+                continue
+            next_capture = now + 1.5
+            if len(image) < 180000:
+                fingerprint = hash(image)
+                if fingerprint != previous or now - sent > 3:
+                    previous, sent = fingerprint, now
+                    await ws.send(json.dumps({"type": "frame", "image": image}))
+            image = None
+        # Status and Stop should not have to wait for the next frame.
         await asyncio.sleep(0.3)
+
+
+def _viewing(client, now):
+    return client.sharing and not client.paused and now < min(client.watch_until, client.share_until)
